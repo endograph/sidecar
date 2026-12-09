@@ -7,6 +7,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 
 import {
   MAX_IDLE_INTERVAL_SECONDS,
+  SIBLING_HEALTH_REFRESH_MS,
   compileGitignoreMatcher,
   createDaemonState,
   groupInstancesByStore,
@@ -364,6 +365,18 @@ describe("groupInstancesByStore", () => {
     expect(groups.find((g) => g.representative === independent)?.siblings).toEqual([]);
     expect(groups.find((g) => g.representative === missingCheckout)?.siblings).toEqual([]);
   });
+  test("keeps distinct peers separate even if they point at the same store", () => {
+    const primary = makeInstance("peer-a", undefined);
+    seedGitCheckout(primary.sidecarPath);
+    const secondPeerConfig = path.join(primary.root, ".sidecar.notes");
+    fs.writeFileSync(secondPeerConfig, 'remote = "git@example.com:y.git"\n', "utf8");
+    const secondPeer: SidecarInstance = { ...primary, configPath: secondPeerConfig };
+
+    const groups = groupInstancesByStore([primary, secondPeer]);
+
+    expect(groups).toHaveLength(2);
+    expect(groups.every((g) => g.siblings.length === 0)).toBe(true);
+  });
 });
 
 describe("runCycle", () => {
@@ -397,7 +410,7 @@ describe("runCycle", () => {
     ]);
   });
 
-  test("backs off quiet cycles and resets immediately when refs change", async () => {
+  test("backs off quiet cycles and resets immediately when refs change or runner becomes dirty", async () => {
     const repo = makeInstance("quiet", undefined);
     seedGitCheckout(repo.sidecarPath);
     vi.spyOn(cli, "readSettings").mockReturnValue({ daemonEnabled: true, autoUpdate: false });
@@ -407,11 +420,12 @@ describe("runCycle", () => {
     let now = 1_000_000;
     vi.spyOn(Date, "now").mockImplementation(() => now);
     let currentRef = "refs/heads/main aaa";
+    let dirty = false;
     let syncedCount = 0;
 
     const state = createDaemonState({ once: false, intervalSeconds: 600, debounceSeconds: 60 });
     const deps = {
-      isDirty: async () => false,
+      isDirty: async () => dirty,
       refsFingerprint: async () => currentRef,
       sync: async () => {
         syncedCount += 1;
@@ -423,12 +437,12 @@ describe("runCycle", () => {
     await runCycle(state, deps);
     expect(syncedCount).toBe(1);
 
-    // Cycle 2 at +600s: skipped due to idle backoff (needs 1200s).
+    // Cycle 2 at +600s: clean and backed off -> skipped.
     now += 600_000;
     await runCycle(state, deps);
     expect(syncedCount).toBe(1);
 
-    // Cycle 3 at +1200s: runs; remote change arrives during sync -> idleCycles resets to 0!
+    // Cycle 3 at +1200s: runs; remote change arrives during sync -> idleCycles resets to 0.
     now += 600_000;
     await runCycle(state, {
       ...deps,
@@ -440,13 +454,84 @@ describe("runCycle", () => {
     });
     expect(syncedCount).toBe(2);
 
-    // Cycle 4 at +600s: runs right on the base 600s cadence because activity reset backoff.
+    // Cycle 4 at +600s: runs on base cadence because remote activity reset backoff, then backs off again.
     now += 600_000;
     await runCycle(state, deps);
     expect(syncedCount).toBe(3);
+
+    // Cycle 5 at +600s: would be skipped by idle backoff, but a dirty runner still syncs immediately.
+    now += 600_000;
+    dirty = true;
+    await runCycle(state, deps);
+    expect(syncedCount).toBe(4);
   });
 
-  test("immediately drops registered checkouts whose directory is gone and prunes sibling worktrees", async () => {
+  test("promotes a healthy sibling when the primary is in failure backoff", async () => {
+    const primary = makeInstance("backoff-primary", undefined);
+    seedGitCheckout(primary.sidecarPath);
+    const siblingA = makeInstance("backoff-sib-a", undefined);
+    seedLinkedWorktreeCheckout(primary.sidecarPath, siblingA.sidecarPath, "a");
+    const siblingB = makeInstance("backoff-sib-b", undefined);
+    seedLinkedWorktreeCheckout(primary.sidecarPath, siblingB.sidecarPath, "b");
+
+    vi.spyOn(cli, "readSettings").mockReturnValue({ daemonEnabled: true, autoUpdate: false });
+    vi.spyOn(cli, "readInstances").mockReturnValue([primary, siblingA, siblingB]);
+    vi.spyOn(cli, "logSidecarEvent").mockImplementation(() => undefined);
+
+    const state = createDaemonState({ once: false, intervalSeconds: 600, debounceSeconds: 60 });
+    state.skipUntilCycle.set(primary.configPath, 10);
+
+    const calls: Array<{ key: string; localOnly?: boolean }> = [];
+    await runCycle(state, {
+      isDirty: async (key) => key === siblingB.configPath,
+      refsFingerprint: async () => "refs/heads/main aaa",
+      sync: async (_state, key, _trigger, options) => {
+        calls.push({ key, localOnly: options?.localOnly });
+        return true;
+      },
+    });
+
+    expect(calls).toEqual([
+      { key: siblingB.configPath, localOnly: true },
+      { key: siblingA.configPath, localOnly: undefined },
+    ]);
+  });
+
+  test("rotates a clean sibling approaching health staleness into the store's single remote sync", async () => {
+    const now = Date.parse("2026-12-09T12:00:00.000Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+
+    const primary = makeInstance("health-primary", new Date(now - 60_000).toISOString());
+    seedGitCheckout(primary.sidecarPath);
+    const freshSibling = makeInstance("health-fresh", new Date(now - 30 * 60_000).toISOString());
+    seedLinkedWorktreeCheckout(primary.sidecarPath, freshSibling.sidecarPath, "fresh");
+    const staleSibling = makeInstance("health-stale", new Date(now - SIBLING_HEALTH_REFRESH_MS - 60_000).toISOString());
+    seedLinkedWorktreeCheckout(primary.sidecarPath, staleSibling.sidecarPath, "stale");
+
+    vi.spyOn(cli, "readSettings").mockReturnValue({ daemonEnabled: true, autoUpdate: false });
+    vi.spyOn(cli, "readInstances").mockReturnValue([primary, freshSibling, staleSibling]);
+    vi.spyOn(cli, "logSidecarEvent").mockImplementation(() => undefined);
+
+    const state = createDaemonState({ once: false, intervalSeconds: 600, debounceSeconds: 60 });
+    const groupKey = groupInstancesByStore([primary, freshSibling, staleSibling])[0].key;
+    state.storeLastRemoteSyncAt.set(groupKey, now - 60_000);
+    state.storeIdleCycles.set(groupKey, 3);
+
+    const syncedKeys: string[] = [];
+    await runCycle(state, {
+      isDirty: async () => false,
+      refsFingerprint: async () => "refs/heads/main aaa",
+      sync: async (_state, key) => {
+        syncedKeys.push(key);
+        return true;
+      },
+    });
+
+    // Only the stale sibling runs the store's single remote sync; primary is not synced twice.
+    expect(syncedKeys).toEqual([staleSibling.configPath]);
+  });
+
+  test("drops missing directories after 3 misses and prunes worktrees on surviving nested stores", async () => {
     const surviving = makeInstance("surviving", undefined);
     seedGitCheckout(surviving.sidecarPath);
     const gone = makeInstance("gone", undefined);
@@ -461,18 +546,27 @@ describe("runCycle", () => {
     const prunedStores: string[] = [];
 
     const state = createDaemonState({ once: false, intervalSeconds: 600, debounceSeconds: 60 });
-    await runCycle(state, {
+    const deps = {
       isDirty: async () => false,
       refsFingerprint: async () => "refs/heads/main aaa",
-      pruneWorktrees: async (sidecarPath) => { prunedStores.push(sidecarPath); },
+      pruneWorktrees: async (sidecarPath: string) => { prunedStores.push(sidecarPath); },
       sync: async () => true,
-    });
+    };
 
-    // Gone directory is dropped immediately and triggers git worktree prune on surviving store.
+    // Miss 1 and 2: keep the 3-miss grace for unmounted volumes / moved repos.
+    await runCycle(state, deps);
+    await runCycle(state, deps);
+    expect(unregister).not.toHaveBeenCalled();
+    expect(prunedStores).toEqual([]);
+    expect(log).toHaveBeenCalledWith("daemon-skip", { root: gone.root, reason: "directory-missing", misses: 1 });
+    expect(log).toHaveBeenCalledWith("daemon-skip", { root: missingConfigOnly.root, reason: "config-missing", misses: 1 });
+
+    // Miss 3: both are pruned and surviving nested store runs `git worktree prune`.
+    await runCycle(state, deps);
     expect(unregister).toHaveBeenCalledWith(gone.configPath);
-    expect(unregister).not.toHaveBeenCalledWith(missingConfigOnly.configPath);
+    expect(unregister).toHaveBeenCalledWith(missingConfigOnly.configPath);
     expect(prunedStores).toEqual([surviving.sidecarPath]);
     expect(log).toHaveBeenCalledWith("daemon-prune", { root: gone.root, reason: "directory-missing" });
-    expect(log).toHaveBeenCalledWith("daemon-skip", { root: missingConfigOnly.root, reason: "config-missing", misses: 1 });
+    expect(log).toHaveBeenCalledWith("daemon-prune", { root: missingConfigOnly.root, reason: "config-missing" });
   });
 });

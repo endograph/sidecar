@@ -249,8 +249,36 @@ describe("worktree listing and pruning", () => {
     const siblings = siblingCheckouts(self, config);
 
     expect(siblings).toEqual([{ path: alive, branch: "sidecar-inbox/u/alive" }]);
-    expect(git).toHaveBeenCalledWith(self, ["worktree", "prune", "--expire", "now"], { check: false });
+    // Uses git's default expiry (never --expire now) so repairLinkedCheckout stays intact.
+    expect(git).toHaveBeenCalledWith(self, ["worktree", "prune"], { check: false });
     expect(logSidecarEvent).toHaveBeenCalledWith("worktree-prune", { sidecarPath: self, pruned: 1 });
+  });
+
+  test("siblingCheckouts never prunes worktrees in standalone repos", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sidecar-wt-standalone-"));
+    tempRoots.push(dir);
+    const self = path.join(dir, "self");
+    const gone = path.join(dir, "gone");
+    fs.mkdirSync(self);
+
+    vi.mocked(git).mockReturnValue({
+      status: 0,
+      stdout: [
+        `worktree ${self}`,
+        "branch refs/heads/sidecar-inbox/u/self",
+        "",
+        `worktree ${gone}`,
+        "branch refs/heads/feature",
+        "prunable gitdir file points to non-existent location",
+        "",
+      ].join("\n"),
+      stderr: "",
+    });
+
+    const siblings = siblingCheckouts(self, { ...config, path: "." });
+
+    expect(siblings).toEqual([]);
+    expect(git).not.toHaveBeenCalledWith(self, ["worktree", "prune"], { check: false });
   });
 
   test("siblingCheckouts does not run git worktree prune when all worktrees exist", () => {
@@ -277,7 +305,7 @@ describe("worktree listing and pruning", () => {
     const siblings = siblingCheckouts(self, config);
 
     expect(siblings).toEqual([{ path: alive, branch: "sidecar-inbox/u/alive" }]);
-    expect(git).not.toHaveBeenCalledWith(self, ["worktree", "prune", "--expire", "now"], { check: false });
+    expect(git).not.toHaveBeenCalledWith(self, ["worktree", "prune"], { check: false });
   });
 });
 
@@ -356,8 +384,13 @@ describe("no-op syncProject call budget", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
     // No push when origin/<inbox> and origin/main already match local tips.
     expect(gitCalls.some(([, args]) => args[0] === "push")).toBe(false);
-    // Clean checkout with unchanged policy never runs `git add -A`.
+    // Clean checkout with unchanged policy never runs `git add -A`, and its
+    // status check uses explicit untracked/submodule flags with optional locks
+    // enabled so stale stat entries refresh once.
     expect(gitCalls.some(([, args]) => args[0] === "add")).toBe(false);
+    expect(gitCalls.some(([, args]) =>
+      args[0] === "status" && args.includes("--untracked-files=all") && args.includes("--ignore-submodules=none"),
+    )).toBe(true);
     // Batched `--no-merged` avoids per-inbox `merge-base --is-ancestor` spawns.
     expect(isAncestor).not.toHaveBeenCalled();
     // Already-current sibling is never checked for dirtiness or fast-forwarded.

@@ -10,6 +10,7 @@ import {
   git,
   gitCommonDir,
   gitDir,
+  isDirty,
   isPrimaryGitCheckout,
   sidecarCommonGitDir,
 } from "../src/git.js";
@@ -72,5 +73,34 @@ describe("pure-FS git metadata helpers", () => {
     ensureCommitIdentity(dir);
     expect(git(dir, ["config", "user.name"]).stdout.trim()).toBeTruthy();
     expect(git(dir, ["config", "user.email"]).stdout.trim()).toBeTruthy();
+  });
+
+  test("isDirty detects new untracked files even when status.showUntrackedFiles is no", () => {
+    const dir = tempDir("sidecar-untracked-");
+    git(dir, ["init", "-b", "main"]);
+    git(dir, ["config", "user.name", "Test"]);
+    git(dir, ["config", "user.email", "test@example.com"]);
+    git(dir, ["config", "status.showUntrackedFiles", "no"]);
+    fs.writeFileSync(path.join(dir, "tracked.txt"), "ok\n", "utf8");
+    git(dir, ["add", "tracked.txt"]);
+    git(dir, ["commit", "-m", "init"]);
+
+    expect(isDirty(dir)).toBe(false);
+    fs.writeFileSync(path.join(dir, "new-note.md"), "untracked\n", "utf8");
+    expect(isDirty(dir)).toBe(true);
+  });
+
+  test("familyPrimaryRoot does not mistake a bare .git container for a main worktree", () => {
+    const base = tempDir("sidecar-bare-wt-");
+    const container = path.join(base, "proj");
+    const bareGit = path.join(container, ".git");
+    const wt = path.join(container, "main");
+    fs.mkdirSync(container);
+    git(container, ["init", "--bare", bareGit]);
+    git(base, ["--git-dir", bareGit, "worktree", "add", "--orphan", "-b", "main", wt]);
+
+    // Bare container is not a working tree, so familyPrimaryRoot falls back to
+    // git worktree list (which names the bare git dir, not the parent container).
+    expect(familyPrimaryRoot(wt)).not.toBe(container);
   });
 });

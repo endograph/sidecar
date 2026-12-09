@@ -1482,7 +1482,7 @@ function hasGitMetadata(repo) {
   return fs3.existsSync(path3.join(repo, ".git"));
 }
 function isDirty(repo) {
-  return Boolean(git(repo, ["--no-optional-locks", "status", "--porcelain"]).stdout.trim());
+  return Boolean(git(repo, ["--no-optional-locks", ...DIRTY_STATUS_ARGS]).stdout.trim());
 }
 function ensureClean(repo) {
   if (isDirty(repo))
@@ -1522,14 +1522,22 @@ function jjDefaultWorkspace(root) {
     return;
   }
 }
+function isBareGitDir(commonDir) {
+  try {
+    const config = fs3.readFileSync(path3.join(commonDir, "config"), "utf8");
+    return /^\s*bare\s*=\s*true\b/mi.test(config);
+  } catch {
+    return true;
+  }
+}
 function gitMainWorktree(root) {
   const metadata = resolveGitMetadata(root);
   if (metadata) {
     if (!metadata.isLinkedWorktree)
       return root;
-    if (path3.basename(metadata.commonDir) === ".git") {
+    if (path3.basename(metadata.commonDir) === ".git" && !isBareGitDir(metadata.commonDir)) {
       const mainRoot = path3.dirname(metadata.commonDir);
-      if (fs3.existsSync(path3.join(mainRoot, ".git")))
+      if (fs3.existsSync(path3.join(metadata.commonDir, "index")))
         return mainRoot;
     }
   }
@@ -1539,9 +1547,10 @@ function gitMainWorktree(root) {
   const entry = result.stdout.split(/\r?\n/).find((line) => line.startsWith("worktree "));
   return entry?.slice("worktree ".length).trim() || undefined;
 }
-var EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+var EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904", DIRTY_STATUS_ARGS;
 var init_git = __esm(() => {
   init_util();
+  DIRTY_STATUS_ARGS = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"];
 });
 
 // src/redaction.ts
@@ -5302,8 +5311,9 @@ function syncProject(root, config, options) {
   if (reviewRequired(config)) {
     return publishReviewed(root, sidecarPath, config, inbox, siblings, stage, options.reviewFloor ?? false, settledMainTip);
   }
-  stage("push-inbox");
+  stage("fetch");
   fetch(sidecarPath, true);
+  stage("push-inbox");
   const inboxUpToDate = syncBranchBeforePush(sidecarPath, inbox, config, { fetched: true });
   if (!inboxUpToDate) {
     pushBranch(sidecarPath, inbox);
@@ -5701,18 +5711,19 @@ function siblingCheckouts(sidecarPath, config) {
   let prunableCount = 0;
   const siblings = [];
   for (const entry of entries) {
-    const missing = entry.prunable || !fs9.existsSync(entry.path);
-    if (missing) {
+    if (entry.prunable) {
       if (!entry.locked)
         prunableCount += 1;
       continue;
     }
+    if (!fs9.existsSync(entry.path))
+      continue;
     if (entry.branch && realpathOr(entry.path) !== self && matchesInboxPrefix(prefix, entry.branch)) {
       siblings.push({ path: entry.path, branch: entry.branch });
     }
   }
-  if (prunableCount > 0) {
-    git(sidecarPath, ["worktree", "prune", "--expire", "now"], { check: false });
+  if (prunableCount > 0 && !isStandalone(config)) {
+    git(sidecarPath, ["worktree", "prune"], { check: false });
     logSidecarEvent("worktree-prune", { sidecarPath, pruned: prunableCount });
   }
   return siblings;
@@ -6228,7 +6239,7 @@ function snapshot(repo, mainRoot, inbox, message = "sidecar snapshot", redaction
   try {
     appliedRevision = fs9.readFileSync(revisionPath, "utf8");
   } catch {}
-  if (!rewired && appliedRevision === revision && !git(repo, ["--no-optional-locks", "status", "--porcelain"]).stdout.trim()) {
+  if (!rewired && appliedRevision === revision && !git(repo, [...DIRTY_STATUS_ARGS]).stdout.trim()) {
     console.log("no sidecar changes to snapshot");
     return false;
   }
@@ -8776,7 +8787,7 @@ function isCycleDue(lastSyncAt, now, baseIntervalSeconds, daemonIntervalSeconds,
 }
 function storeGroupKey(configPath, sidecarPath) {
   const commonDir = sidecarPath ? sidecarCommonGitDir(sidecarPath) : undefined;
-  return commonDir ? `store:${commonDir}` : `peer:${configPath}`;
+  return commonDir ? `store:${commonDir}\x00${peerName(configPath)}` : `peer:${configPath}`;
 }
 function groupInstancesByStore(instances) {
   const grouped = new Map;
@@ -8929,20 +8940,16 @@ async function runCycle(state, deps = {}) {
   const prunedRemotes = new Set;
   for (const instance of readInstances()) {
     const key = instance.configPath;
-    if (!fs14.existsSync(instance.root)) {
-      pruneInstance(state, key, "directory-missing");
-      prunedRemotes.add(instance.remote);
-      skipped += 1;
-      continue;
-    }
-    if (!fs14.existsSync(instance.configPath)) {
+    const rootExists = fs14.existsSync(instance.root);
+    if (!rootExists || !fs14.existsSync(instance.configPath)) {
+      const reason = rootExists ? "config-missing" : "directory-missing";
       const misses = (state.misses.get(key) ?? 0) + 1;
       state.misses.set(key, misses);
       if (misses >= PRUNE_AFTER_MISSES) {
-        pruneInstance(state, key, "config-missing");
+        pruneInstance(state, key, reason);
         prunedRemotes.add(instance.remote);
       } else {
-        logSidecarEvent("daemon-skip", { ...peerFields(key), reason: "config-missing", misses });
+        logSidecarEvent("daemon-skip", { ...peerFields(key), reason, misses });
       }
       skipped += 1;
       continue;
@@ -8955,22 +8962,29 @@ async function runCycle(state, deps = {}) {
     for (const group of groups) {
       if (!prunedRemotes.has(group.representative.remote))
         continue;
+      if (path12.resolve(group.representative.sidecarPath) === path12.resolve(group.representative.root))
+        continue;
       if (!hasGitMetadata(group.representative.sidecarPath))
         continue;
       await doPruneWorktrees(group.representative.sidecarPath);
     }
   }
   for (const group of groups) {
-    const rep = group.representative;
-    const repKey = rep.configPath;
-    if (state.cycleCount < (state.skipUntilCycle.get(repKey) ?? 0)) {
-      skipped += 1 + group.siblings.length;
+    const members = [group.representative, ...group.siblings];
+    const eligible = members.filter((member) => state.cycleCount >= (state.skipUntilCycle.get(member.configPath) ?? 0));
+    skipped += members.length - eligible.length;
+    if (!eligible.length)
       continue;
-    }
+    const now = Date.now();
+    const healthRunner = selectStaleHealthMember(state, eligible, now);
+    const runner = healthRunner ?? eligible[0];
+    const runnerKey = runner.configPath;
     let hadLocalActivity = false;
-    for (const sibling of group.siblings) {
+    for (const sibling of eligible) {
+      if (sibling === runner)
+        continue;
       const sibKey = sibling.configPath;
-      if (state.syncing.has(sibKey) || state.cycleCount < (state.skipUntilCycle.get(sibKey) ?? 0)) {
+      if (state.syncing.has(sibKey)) {
         skipped += 1;
         continue;
       }
@@ -8985,22 +8999,29 @@ async function runCycle(state, deps = {}) {
         failed += 1;
       }
     }
-    const baseIntervalSeconds = scheduleFor(repKey, state.options).intervalSeconds;
-    const lastSyncAt = state.storeLastRemoteSyncAt.get(group.key) ?? state.lastRemoteSyncAt.get(repKey);
+    const baseIntervalSeconds = scheduleFor(runnerKey, state.options).intervalSeconds;
+    const lastSyncAt = state.storeLastRemoteSyncAt.get(group.key) ?? state.lastRemoteSyncAt.get(runnerKey);
     const idleCycles = hadLocalActivity ? 0 : state.storeIdleCycles.get(group.key) ?? 0;
-    if (!state.options.once && !hadLocalActivity && !isCycleDue(lastSyncAt, Date.now(), baseIntervalSeconds, state.options.intervalSeconds, idleCycles)) {
+    let shouldRun = state.options.once || hadLocalActivity || Boolean(healthRunner) || isCycleDue(lastSyncAt, now, baseIntervalSeconds, state.options.intervalSeconds, idleCycles);
+    if (!shouldRun && !state.syncing.has(runnerKey) && await checkDirty(runnerKey, runner.sidecarPath)) {
+      hadLocalActivity = true;
+      shouldRun = true;
+    }
+    if (!shouldRun) {
       skipped += 1;
       continue;
     }
-    const before = await fingerprint(rep.sidecarPath);
-    const ok = await doSync(state, repKey, "cycle");
-    state.storeLastRemoteSyncAt.set(group.key, Date.now());
+    const before = await fingerprint(runner.sidecarPath);
+    const ok = await doSync(state, runnerKey, "cycle");
     if (ok) {
       synced += 1;
-      const after = await fingerprint(rep.sidecarPath);
+      const finishedAt = Date.now();
+      state.storeLastRemoteSyncAt.set(group.key, finishedAt);
+      state.lastRemoteSyncAt.set(runnerKey, finishedAt);
+      const after = await fingerprint(runner.sidecarPath);
       if (hadLocalActivity || before === undefined || after === undefined || before !== after) {
         state.storeIdleCycles.set(group.key, 0);
-      } else {
+      } else if (!healthRunner) {
         const nextIdle = Math.min((state.storeIdleCycles.get(group.key) ?? 0) + 1, MAX_IDLE_BACKOFF_STEPS);
         state.storeIdleCycles.set(group.key, nextIdle);
       }
@@ -9009,6 +9030,31 @@ async function runCycle(state, deps = {}) {
     }
   }
   logSidecarEvent("daemon-cycle", { synced, failed, skipped });
+}
+function checkoutLastRemoteSyncAt(state, instance) {
+  const inMemory = state.lastRemoteSyncAt.get(instance.configPath);
+  if (inMemory !== undefined)
+    return inMemory;
+  if (!instance.lastSyncAt)
+    return;
+  const parsed = Date.parse(instance.lastSyncAt);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+function selectStaleHealthMember(state, eligible, now) {
+  if (eligible.length <= 1)
+    return;
+  let oldest;
+  let oldestAt = Number.POSITIVE_INFINITY;
+  for (const member of eligible) {
+    const last = checkoutLastRemoteSyncAt(state, member);
+    if (last === undefined || now - last < SIBLING_HEALTH_REFRESH_MS)
+      continue;
+    if (last < oldestAt) {
+      oldestAt = last;
+      oldest = member;
+    }
+  }
+  return oldest;
 }
 function pruneInstance(state, key, reason) {
   unregisterInstance(key);
@@ -9031,7 +9077,7 @@ function pruneInstance(state, key, reason) {
   logSidecarEvent("daemon-prune", { ...peerFields(key), reason });
 }
 async function pruneCheckoutWorktrees(sidecarPath) {
-  await runChild("git", ["-C", sidecarPath, "worktree", "prune", "--expire", "now"], { timeoutMs: 30000 });
+  await runChild("git", ["-C", sidecarPath, "worktree", "prune"], { timeoutMs: 30000 });
 }
 async function repoRefsFingerprint(sidecarPath) {
   if (!hasGitMetadata(sidecarPath))
@@ -9039,17 +9085,15 @@ async function repoRefsFingerprint(sidecarPath) {
   const result = await runChild("git", ["-C", sidecarPath, "--no-optional-locks", "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/remotes/origin/"], { timeoutMs: 30000 });
   if (result.status !== 0)
     return;
-  return result.stdout;
+  const healthPrefix = `refs/remotes/origin/${HEALTH_BRANCH_PREFIX}`;
+  return result.stdout.split(/\r?\n/).filter((line) => line && !line.startsWith(healthPrefix)).join(`
+`);
 }
 async function syncInstance(state, key, trigger, options = {}) {
   if (state.syncing.has(key))
     return false;
   const root = peerRoot(key);
-  if (!fs14.existsSync(root)) {
-    pruneInstance(state, key, "directory-missing");
-    return false;
-  }
-  if (!fs14.existsSync(key))
+  if (!fs14.existsSync(root) || !fs14.existsSync(key))
     return false;
   const peer = peerName(key);
   const instanceSidecarPath = readInstances().find((instance) => instance.configPath === key)?.sidecarPath;
@@ -9158,7 +9202,7 @@ async function checkoutIsDirty(key, knownSidecarPath) {
   const sidecarPath = knownSidecarPath ?? readInstances().find((instance) => instance.configPath === key)?.sidecarPath;
   if (!sidecarPath || !fs14.existsSync(sidecarPath))
     return false;
-  const result = await runChild("git", ["-C", sidecarPath, "--no-optional-locks", "status", "--porcelain"], { timeoutMs: 30000 });
+  const result = await runChild("git", ["-C", sidecarPath, "--no-optional-locks", ...DIRTY_STATUS_ARGS], { timeoutMs: 30000 });
   if (result.status !== 0)
     return true;
   return Boolean(result.stdout.trim());
@@ -9594,13 +9638,14 @@ function isInsidePath2(child, parent) {
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
-var import_ignore, SKIP_LOCAL_EXEC_ENV2 = "SIDECAR_SKIP_LOCAL_EXEC", GLOBAL_EXEC_ENV2 = "SIDECAR_GLOBAL_EXEC", SKIP_UPDATE_ENV = "SIDECAR_SKIP_UPDATE", WATCH_LIMIT = 100, SYNC_TIMEOUT_MS, UPDATE_CHECK_INTERVAL_MS, PRUNE_AFTER_MISSES = 3, SETTLE_WINDOW_MS = 5000, MAX_BACKOFF_CYCLES = 6, MAX_IDLE_INTERVAL_SECONDS, MAX_IDLE_BACKOFF_STEPS = 8, CYCLE_DRIFT_TOLERANCE_MS = 5000, chokidarModule;
+var import_ignore, SKIP_LOCAL_EXEC_ENV2 = "SIDECAR_SKIP_LOCAL_EXEC", GLOBAL_EXEC_ENV2 = "SIDECAR_GLOBAL_EXEC", SKIP_UPDATE_ENV = "SIDECAR_SKIP_UPDATE", WATCH_LIMIT = 100, SYNC_TIMEOUT_MS, UPDATE_CHECK_INTERVAL_MS, PRUNE_AFTER_MISSES = 3, SETTLE_WINDOW_MS = 5000, MAX_BACKOFF_CYCLES = 6, MAX_IDLE_INTERVAL_SECONDS, SIBLING_HEALTH_REFRESH_MS, MAX_IDLE_BACKOFF_STEPS = 8, CYCLE_DRIFT_TOLERANCE_MS = 5000, chokidarModule;
 var init_daemon = __esm(() => {
   init_cli();
   import_ignore = __toESM(require_ignore(), 1);
   SYNC_TIMEOUT_MS = 10 * 60 * 1000;
   UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
   MAX_IDLE_INTERVAL_SECONDS = 60 * 60;
+  SIBLING_HEALTH_REFRESH_MS = HEALTH_STALE_AFTER_MS / 2;
 });
 
 // src/cmd-daemon.ts
@@ -10467,6 +10512,7 @@ var init_cli = __esm(() => {
   init_install();
   init_config();
   init_rules();
+  init_health();
   init_state();
   init_service();
   init_ui();

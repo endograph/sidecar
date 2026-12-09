@@ -10,6 +10,7 @@ import path from "node:path";
 import { paint } from "./color.js";
 import { SidecarError, currentMachine, currentUser, nowIso, realpathOr, slug, utcTimestamp } from "./util.js";
 import {
+  DIRTY_STATUS_ARGS,
   branchExists,
   currentBranch,
   emptyTree,
@@ -161,8 +162,9 @@ export function syncProject(
     return publishReviewed(root, sidecarPath, config, inbox, siblings, stage, options.reviewFloor ?? false, settledMainTip);
   }
 
-  stage("push-inbox");
+  stage("fetch");
   fetch(sidecarPath, true);
+  stage("push-inbox");
   const inboxUpToDate = syncBranchBeforePush(sidecarPath, inbox, config, { fetched: true });
   if (!inboxUpToDate) {
     pushBranch(sidecarPath, inbox);
@@ -787,8 +789,10 @@ export function parseWorktreeList(stdout: string): WorktreeEntry[] {
  *
  * Asked of git rather than of the instance registry: the worktree list is the
  * authoritative set, it needs no bookkeeping to stay true, and it is right even
- * where the registry is unavailable. Prunable entries (deleted worktrees) are
- * pruned immediately under the sync lock so they are never retried.
+ * where the registry is unavailable. Prunable or missing worktrees are skipped
+ * so they are never retried; for nested sidecars, `git worktree prune` runs
+ * with git's default expiry so expired entries are cleaned up without
+ * defeating `repairLinkedCheckout` on recently moved repos or unmounted volumes.
  */
 export function siblingCheckouts(sidecarPath: string, config: SidecarConfig): SiblingCheckout[] {
   const result = git(sidecarPath, ["worktree", "list", "--porcelain"], { check: false });
@@ -805,17 +809,17 @@ export function siblingCheckouts(sidecarPath: string, config: SidecarConfig): Si
   // deleted worktrees awaiting pruning, and — in a standalone repo — the user's
   // own worktrees.
   for (const entry of entries) {
-    const missing = entry.prunable || !fs.existsSync(entry.path);
-    if (missing) {
+    if (entry.prunable) {
       if (!entry.locked) prunableCount += 1;
       continue;
     }
+    if (!fs.existsSync(entry.path)) continue;
     if (entry.branch && realpathOr(entry.path) !== self && matchesInboxPrefix(prefix, entry.branch)) {
       siblings.push({ path: entry.path, branch: entry.branch });
     }
   }
-  if (prunableCount > 0) {
-    git(sidecarPath, ["worktree", "prune", "--expire", "now"], { check: false });
+  if (prunableCount > 0 && !isStandalone(config)) {
+    git(sidecarPath, ["worktree", "prune"], { check: false });
     logSidecarEvent("worktree-prune", { sidecarPath, pruned: prunableCount });
   }
   return siblings;
@@ -1650,10 +1654,15 @@ export function snapshot(
   const revision = `${REDACTION_FILTER_REVISION}:${redactionMode}:${rulesFingerprint(policy?.rules)}`;
   let appliedRevision = "";
   try { appliedRevision = fs.readFileSync(revisionPath, "utf8"); } catch { /* first snapshot */ }
-  // When policy and filter wiring are unchanged, a read-only dirty check avoids
-  // running `git add -A` (which rewrites index.lock) on every clean sync. A
-  // broken clean filter still fails `git status` closed.
-  if (!rewired && appliedRevision === revision && !git(repo, ["--no-optional-locks", "status", "--porcelain"]).stdout.trim()) {
+  // When policy and filter wiring are unchanged, check cleanliness before
+  // staging so clean syncs skip `git add -A`. Keep optional locks enabled here
+  // (unlike read-only daemon polls) so git refreshes stale stat cache entries
+  // once instead of re-running the clean filter on every future poll; git only
+  // writes the index when stat metadata actually changed. Explicit untracked
+  // and submodule flags match `git add -A` even when repo/global config sets
+  // `status.showUntrackedFiles = no`, and a broken clean filter still fails
+  // `git status` closed.
+  if (!rewired && appliedRevision === revision && !git(repo, [...DIRTY_STATUS_ARGS]).stdout.trim()) {
     console.log("no sidecar changes to snapshot");
     return false;
   }

@@ -255,10 +255,16 @@ export function hasGitMetadata(repo: string): boolean {
   return fs.existsSync(path.join(repo, ".git"));
 }
 
+/**
+ * Flags that make `git status --porcelain` match `git add -A` regardless of
+ * user/repo `status.showUntrackedFiles` or `diff.ignoreSubmodules` settings.
+ */
+export const DIRTY_STATUS_ARGS = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"] as const;
+
 export function isDirty(repo: string): boolean {
   // --no-optional-locks keeps read-only status checks from refreshing the index
   // via index.lock, which otherwise emits filesystem events on every poll.
-  return Boolean(git(repo, ["--no-optional-locks", "status", "--porcelain"]).stdout.trim());
+  return Boolean(git(repo, ["--no-optional-locks", ...DIRTY_STATUS_ARGS]).stdout.trim());
 }
 
 export function ensureClean(repo: string): void {
@@ -331,14 +337,26 @@ function jjDefaultWorkspace(root: string): string | undefined {
   }
 }
 
+function isBareGitDir(commonDir: string): boolean {
+  try {
+    const config = fs.readFileSync(path.join(commonDir, "config"), "utf8");
+    return /^\s*bare\s*=\s*true\b/mi.test(config);
+  } catch {
+    return true;
+  }
+}
+
 /** `git worktree list` names the main worktree first; resolve from `.git` metadata when possible. */
 function gitMainWorktree(root: string): string | undefined {
   const metadata = resolveGitMetadata(root);
   if (metadata) {
     if (!metadata.isLinkedWorktree) return root;
-    if (path.basename(metadata.commonDir) === ".git") {
+    // Only treat the parent of a `.git` commonDir as the main worktree when it
+    // is not a bare repository (e.g. bare-in-`.git` worktree layouts or
+    // `--separate-git-dir` stores fall through to git).
+    if (path.basename(metadata.commonDir) === ".git" && !isBareGitDir(metadata.commonDir)) {
       const mainRoot = path.dirname(metadata.commonDir);
-      if (fs.existsSync(path.join(mainRoot, ".git"))) return mainRoot;
+      if (fs.existsSync(path.join(metadata.commonDir, "index"))) return mainRoot;
     }
   }
   const result = git(root, ["worktree", "list", "--porcelain"], { check: false });
