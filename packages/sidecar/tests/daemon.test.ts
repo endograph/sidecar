@@ -531,6 +531,40 @@ describe("runCycle", () => {
     expect(syncedKeys).toEqual([staleSibling.configPath]);
   });
 
+  test("rotates a never-remotely-synced sibling for health and skips members currently syncing", async () => {
+    const now = Date.parse("2026-12-09T12:00:00.000Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+
+    const primary = makeInstance("never-primary", new Date(now - 60_000).toISOString());
+    seedGitCheckout(primary.sidecarPath);
+    const syncingSibling = makeInstance("never-syncing", undefined);
+    seedLinkedWorktreeCheckout(primary.sidecarPath, syncingSibling.sidecarPath, "syncing");
+    const neverSyncedSibling = makeInstance("never-synced", undefined);
+    seedLinkedWorktreeCheckout(primary.sidecarPath, neverSyncedSibling.sidecarPath, "never");
+
+    vi.spyOn(cli, "readSettings").mockReturnValue({ daemonEnabled: true, autoUpdate: false });
+    vi.spyOn(cli, "readInstances").mockReturnValue([primary, syncingSibling, neverSyncedSibling]);
+    vi.spyOn(cli, "logSidecarEvent").mockImplementation(() => undefined);
+
+    const state = createDaemonState({ once: false, intervalSeconds: 600, debounceSeconds: 60 });
+    state.syncing.add(syncingSibling.configPath);
+    const groupKey = groupInstancesByStore([primary, syncingSibling, neverSyncedSibling])[0].key;
+    state.storeLastRemoteSyncAt.set(groupKey, now - 60_000);
+    state.storeIdleCycles.set(groupKey, 3);
+
+    const syncedKeys: string[] = [];
+    await runCycle(state, {
+      isDirty: async () => false,
+      refsFingerprint: async () => "refs/heads/main aaa",
+      sync: async (_state, key) => {
+        syncedKeys.push(key);
+        return true;
+      },
+    });
+
+    expect(syncedKeys).toEqual([neverSyncedSibling.configPath]);
+  });
+
   test("drops missing directories after 3 misses and prunes worktrees on surviving nested stores", async () => {
     const surviving = makeInstance("surviving", undefined);
     seedGitCheckout(surviving.sidecarPath);

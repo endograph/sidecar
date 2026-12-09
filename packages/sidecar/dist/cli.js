@@ -1550,7 +1550,7 @@ function gitMainWorktree(root) {
 var EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904", DIRTY_STATUS_ARGS;
 var init_git = __esm(() => {
   init_util();
-  DIRTY_STATUS_ARGS = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"];
+  DIRTY_STATUS_ARGS = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty"];
 });
 
 // src/redaction.ts
@@ -5723,7 +5723,7 @@ function siblingCheckouts(sidecarPath, config) {
     }
   }
   if (prunableCount > 0 && !isStandalone(config)) {
-    git(sidecarPath, ["worktree", "prune"], { check: false });
+    git(sidecarPath, ["worktree", "prune", "--expire", "1.week.ago"], { check: false });
     logSidecarEvent("worktree-prune", { sidecarPath, pruned: prunableCount });
   }
   return siblings;
@@ -8971,7 +8971,7 @@ async function runCycle(state, deps = {}) {
   }
   for (const group of groups) {
     const members = [group.representative, ...group.siblings];
-    const eligible = members.filter((member) => state.cycleCount >= (state.skipUntilCycle.get(member.configPath) ?? 0));
+    const eligible = members.filter((member) => !state.syncing.has(member.configPath) && state.cycleCount >= (state.skipUntilCycle.get(member.configPath) ?? 0));
     skipped += members.length - eligible.length;
     if (!eligible.length)
       continue;
@@ -9046,8 +9046,8 @@ function selectStaleHealthMember(state, eligible, now) {
   let oldest;
   let oldestAt = Number.POSITIVE_INFINITY;
   for (const member of eligible) {
-    const last = checkoutLastRemoteSyncAt(state, member);
-    if (last === undefined || now - last < SIBLING_HEALTH_REFRESH_MS)
+    const last = checkoutLastRemoteSyncAt(state, member) ?? 0;
+    if (now - last < SIBLING_HEALTH_REFRESH_MS)
       continue;
     if (last < oldestAt) {
       oldestAt = last;
@@ -9077,7 +9077,7 @@ function pruneInstance(state, key, reason) {
   logSidecarEvent("daemon-prune", { ...peerFields(key), reason });
 }
 async function pruneCheckoutWorktrees(sidecarPath) {
-  await runChild("git", ["-C", sidecarPath, "worktree", "prune"], { timeoutMs: 30000 });
+  await runChild("git", ["-C", sidecarPath, "worktree", "prune", "--expire", "1.week.ago"], { timeoutMs: 30000 });
 }
 async function repoRefsFingerprint(sidecarPath) {
   if (!hasGitMetadata(sidecarPath))

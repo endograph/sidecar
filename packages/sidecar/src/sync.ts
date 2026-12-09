@@ -790,9 +790,10 @@ export function parseWorktreeList(stdout: string): WorktreeEntry[] {
  * Asked of git rather than of the instance registry: the worktree list is the
  * authoritative set, it needs no bookkeeping to stay true, and it is right even
  * where the registry is unavailable. Prunable or missing worktrees are skipped
- * so they are never retried; for nested sidecars, `git worktree prune` runs
- * with git's default expiry so expired entries are cleaned up without
- * defeating `repairLinkedCheckout` on recently moved repos or unmounted volumes.
+ * immediately so they are never retried; for nested sidecars, `git worktree
+ * prune --expire 1.week.ago` cleans up long-gone entries without immediately
+ * deleting recently moved checkouts before `repairLinkedCheckout` can reconnect
+ * them (plain `git worktree prune` without `--expire` prunes at once).
  */
 export function siblingCheckouts(sidecarPath: string, config: SidecarConfig): SiblingCheckout[] {
   const result = git(sidecarPath, ["worktree", "list", "--porcelain"], { check: false });
@@ -819,7 +820,7 @@ export function siblingCheckouts(sidecarPath: string, config: SidecarConfig): Si
     }
   }
   if (prunableCount > 0 && !isStandalone(config)) {
-    git(sidecarPath, ["worktree", "prune"], { check: false });
+    git(sidecarPath, ["worktree", "prune", "--expire", "1.week.ago"], { check: false });
     logSidecarEvent("worktree-prune", { sidecarPath, pruned: prunableCount });
   }
   return siblings;

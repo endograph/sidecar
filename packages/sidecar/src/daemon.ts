@@ -389,9 +389,11 @@ export async function runCycle(state: DaemonState, deps: CycleDeps = {}): Promis
   }
 
   const groups = groupInstancesByStore(live);
-  // If any checkout was pruned this cycle, run `git worktree prune` (with
-  // git's default expiry) once per surviving nested store for the same remote.
-  // Never prune standalone repos, whose worktrees belong to the user.
+  // If any checkout was pruned this cycle, run `git worktree prune --expire
+  // 1.week.ago` once per surviving nested store for the same remote so
+  // long-gone entries are cleaned up without immediately removing a recently
+  // moved worktree. Never prune standalone repos, whose worktrees belong to
+  // the user.
   if (prunedRemotes.size > 0) {
     for (const group of groups) {
       if (!prunedRemotes.has(group.representative.remote)) continue;
@@ -403,7 +405,9 @@ export async function runCycle(state: DaemonState, deps: CycleDeps = {}): Promis
 
   for (const group of groups) {
     const members = [group.representative, ...group.siblings];
-    const eligible = members.filter((member) => state.cycleCount >= (state.skipUntilCycle.get(member.configPath) ?? 0));
+    const eligible = members.filter(
+      (member) => !state.syncing.has(member.configPath) && state.cycleCount >= (state.skipUntilCycle.get(member.configPath) ?? 0),
+    );
     skipped += members.length - eligible.length;
     if (!eligible.length) continue;
 
@@ -494,8 +498,9 @@ function checkoutLastRemoteSyncAt(state: DaemonState, instance: SidecarInstance)
 
 /**
  * Picks the stalest eligible member whose own remote heartbeat is due for
- * refresh (`>= SIBLING_HEALTH_REFRESH_MS`), or undefined when every member is
- * still fresh (or has never published a heartbeat yet).
+ * refresh (`>= SIBLING_HEALTH_REFRESH_MS`), treating a member that has never
+ * completed a remote sync as the oldest so it still gets a turn to publish an
+ * initial heartbeat. Returns undefined when every member is fresh.
  */
 function selectStaleHealthMember(
   state: DaemonState,
@@ -506,8 +511,8 @@ function selectStaleHealthMember(
   let oldest: SidecarInstance | undefined;
   let oldestAt = Number.POSITIVE_INFINITY;
   for (const member of eligible) {
-    const last = checkoutLastRemoteSyncAt(state, member);
-    if (last === undefined || now - last < SIBLING_HEALTH_REFRESH_MS) continue;
+    const last = checkoutLastRemoteSyncAt(state, member) ?? 0;
+    if (now - last < SIBLING_HEALTH_REFRESH_MS) continue;
     if (last < oldestAt) {
       oldestAt = last;
       oldest = member;
@@ -536,7 +541,7 @@ function pruneInstance(state: DaemonState, key: PeerKey, reason: "config-missing
 }
 
 async function pruneCheckoutWorktrees(sidecarPath: string): Promise<void> {
-  await runChild("git", ["-C", sidecarPath, "worktree", "prune"], { timeoutMs: 30_000 });
+  await runChild("git", ["-C", sidecarPath, "worktree", "prune", "--expire", "1.week.ago"], { timeoutMs: 30_000 });
 }
 
 async function repoRefsFingerprint(sidecarPath: string): Promise<string | undefined> {

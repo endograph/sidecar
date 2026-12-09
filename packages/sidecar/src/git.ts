@@ -258,8 +258,10 @@ export function hasGitMetadata(repo: string): boolean {
 /**
  * Flags that make `git status --porcelain` match `git add -A` regardless of
  * user/repo `status.showUntrackedFiles` or `diff.ignoreSubmodules` settings.
+ * `dirty` matches `git add -A` (reports new submodule commits, ignores dirty
+ * submodule working trees that `git add -A` cannot stage).
  */
-export const DIRTY_STATUS_ARGS = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"] as const;
+export const DIRTY_STATUS_ARGS = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty"] as const;
 
 export function isDirty(repo: string): boolean {
   // --no-optional-locks keeps read-only status checks from refreshing the index

@@ -249,8 +249,9 @@ describe("worktree listing and pruning", () => {
     const siblings = siblingCheckouts(self, config);
 
     expect(siblings).toEqual([{ path: alive, branch: "sidecar-inbox/u/alive" }]);
-    // Uses git's default expiry (never --expire now) so repairLinkedCheckout stays intact.
-    expect(git).toHaveBeenCalledWith(self, ["worktree", "prune"], { check: false });
+    // Uses an explicit 1-week grace window (never --expire now or plain prune,
+    // which prunes immediately) so repairLinkedCheckout stays intact.
+    expect(git).toHaveBeenCalledWith(self, ["worktree", "prune", "--expire", "1.week.ago"], { check: false });
     expect(logSidecarEvent).toHaveBeenCalledWith("worktree-prune", { sidecarPath: self, pruned: 1 });
   });
 
@@ -278,7 +279,7 @@ describe("worktree listing and pruning", () => {
     const siblings = siblingCheckouts(self, { ...config, path: "." });
 
     expect(siblings).toEqual([]);
-    expect(git).not.toHaveBeenCalledWith(self, ["worktree", "prune"], { check: false });
+    expect(git).not.toHaveBeenCalledWith(self, ["worktree", "prune", "--expire", "1.week.ago"], { check: false });
   });
 
   test("siblingCheckouts does not run git worktree prune when all worktrees exist", () => {
@@ -305,7 +306,7 @@ describe("worktree listing and pruning", () => {
     const siblings = siblingCheckouts(self, config);
 
     expect(siblings).toEqual([{ path: alive, branch: "sidecar-inbox/u/alive" }]);
-    expect(git).not.toHaveBeenCalledWith(self, ["worktree", "prune"], { check: false });
+    expect(git).not.toHaveBeenCalledWith(self, ["worktree", "prune", "--expire", "1.week.ago"], { check: false });
   });
 });
 
@@ -389,7 +390,7 @@ describe("no-op syncProject call budget", () => {
     // enabled so stale stat entries refresh once.
     expect(gitCalls.some(([, args]) => args[0] === "add")).toBe(false);
     expect(gitCalls.some(([, args]) =>
-      args[0] === "status" && args.includes("--untracked-files=all") && args.includes("--ignore-submodules=none"),
+      args[0] === "status" && args.includes("--untracked-files=all") && args.includes("--ignore-submodules=dirty"),
     )).toBe(true);
     // Batched `--no-merged` avoids per-inbox `merge-base --is-ancestor` spawns.
     expect(isAncestor).not.toHaveBeenCalled();
