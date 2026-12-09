@@ -317,7 +317,7 @@ function instanceStatus(instance: SidecarInstance): InstanceStatus {
   if (checkout === "present") {
     const branch = git(instance.sidecarPath, ["branch", "--show-current"], { check: false });
     if (branch.status === 0) currentBranch = branch.stdout.trim();
-    const status = git(instance.sidecarPath, ["status", "--porcelain"], { check: false });
+    const status = git(instance.sidecarPath, ["--no-optional-locks", "status", "--porcelain"], { check: false });
     if (status.status === 0) dirty = status.stdout.trim() ? "yes" : "no";
   }
 

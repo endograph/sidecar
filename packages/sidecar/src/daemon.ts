@@ -20,6 +20,8 @@ import {
   findExecutableOnPath,
   findGlobalSidecarExecutable,
   globalSidecarVersion,
+  hasGitMetadata,
+  isPrimaryGitCheckout,
   logSidecarEvent,
   packageVersion,
   peerNameOf,
@@ -31,6 +33,7 @@ import {
   readSettings,
   reviewDueDir,
   reviewRequired,
+  sidecarCommonGitDir,
   sidecarStateDir,
   startDetachedDaemon,
   unregisterInstance,
@@ -53,12 +56,88 @@ const PRUNE_AFTER_MISSES = 3;
 // once more whether anything real landed in the middle of it.
 const SETTLE_WINDOW_MS = 5000;
 const MAX_BACKOFF_CYCLES = 6;
+/** Cap for exponential idle backoff on quiet repos (matches fleet health heartbeat cadence). */
+export const MAX_IDLE_INTERVAL_SECONDS = 60 * 60;
+const MAX_IDLE_BACKOFF_STEPS = 8;
+const CYCLE_DRIFT_TOLERANCE_MS = 5000;
 
 export type DaemonOptions = {
   once: boolean;
   intervalSeconds: number;
   debounceSeconds: number;
 };
+
+/**
+ * Effective poll interval for a quiet store after `idleCycles` consecutive
+ * unchanged cycles: doubles from `baseIntervalSeconds` up to
+ * `MAX_IDLE_INTERVAL_SECONDS` (or `baseIntervalSeconds` when already longer).
+ */
+export function nextCycleIntervalSeconds(baseIntervalSeconds: number, idleCycles: number): number {
+  const maxInterval = Math.max(baseIntervalSeconds, MAX_IDLE_INTERVAL_SECONDS);
+  if (idleCycles <= 0) return baseIntervalSeconds;
+  return Math.min(baseIntervalSeconds * 2 ** Math.min(idleCycles, MAX_IDLE_BACKOFF_STEPS), maxInterval);
+}
+
+/**
+ * Whether a store is due for a cycle sync at `now` (epoch ms).
+ *
+ * A store that synced recently (including via watch/remote-due) or has backed
+ * off after consecutive quiet cycles is skipped until its effective interval
+ * elapses. Peers asking for a base interval longer than the daemon's own poll
+ * keep the existing one-cycle lookahead slack so they never slip past their
+ * configured cadence.
+ */
+export function isCycleDue(
+  lastSyncAt: number | undefined,
+  now: number,
+  baseIntervalSeconds: number,
+  daemonIntervalSeconds: number,
+  idleCycles: number,
+): boolean {
+  if (lastSyncAt === undefined) return true;
+  const effectiveSeconds = nextCycleIntervalSeconds(baseIntervalSeconds, idleCycles);
+  const waitMs =
+    idleCycles === 0 && baseIntervalSeconds > daemonIntervalSeconds
+      ? (baseIntervalSeconds - daemonIntervalSeconds) * 1000
+      : Math.max(0, effectiveSeconds * 1000 - CYCLE_DRIFT_TOLERANCE_MS);
+  return now - lastSyncAt >= waitMs;
+}
+
+export type CycleGroup = {
+  key: string;
+  representative: SidecarInstance;
+  siblings: SidecarInstance[];
+};
+
+function storeGroupKey(configPath: PeerKey, sidecarPath?: string): string {
+  const commonDir = sidecarPath ? sidecarCommonGitDir(sidecarPath) : undefined;
+  return commonDir ? `store:${commonDir}` : `peer:${configPath}`;
+}
+
+/**
+ * Groups registered instances that share a single Git object store (linked
+ * worktrees of one sidecar clone) so a cycle runs one remote sync per store
+ * instead of one per worktree. Independent clones and missing checkouts each
+ * stay in their own group of one.
+ */
+export function groupInstancesByStore(instances: SidecarInstance[]): CycleGroup[] {
+  const grouped = new Map<string, SidecarInstance[]>();
+  for (const instance of instances) {
+    const key = storeGroupKey(instance.configPath, instance.sidecarPath);
+    const list = grouped.get(key);
+    if (list) list.push(instance);
+    else grouped.set(key, [instance]);
+  }
+  const groups: CycleGroup[] = [];
+  for (const [key, members] of grouped) {
+    const primaryIndex = members.findIndex((member) => isPrimaryGitCheckout(member.sidecarPath));
+    const repIndex = primaryIndex >= 0 ? primaryIndex : 0;
+    const representative = members[repIndex];
+    const siblings = members.filter((_, index) => index !== repIndex);
+    groups.push({ key, representative, siblings });
+  }
+  return groups;
+}
 
 /**
  * Whether a peer's sync output and watcher errors must stay out of the
@@ -121,11 +200,15 @@ type Watcher = {
   close(): Promise<void>;
 };
 
-type DaemonState = {
+export type DaemonState = {
   options: DaemonOptions;
   syncing: Set<string>;
   syncingFamilies: Set<string>;
   lastRemoteSyncAt: Map<string, number>;
+  /** Last remote sync timestamp per shared Git store (or standalone peer). */
+  storeLastRemoteSyncAt: Map<string, number>;
+  /** Consecutive unchanged cycle count per shared Git store, driving idle backoff. */
+  storeIdleCycles: Map<string, number>;
   /** One booked remote round trip per peer, and when it fires (epoch ms). */
   remoteTimers: Map<string, { timer: NodeJS.Timeout; at: number }>;
   pendingTimers: Map<string, NodeJS.Timeout>;
@@ -142,12 +225,14 @@ type DaemonState = {
   staleNotified: boolean;
 };
 
-export async function runDaemonLoop(options: DaemonOptions): Promise<number> {
-  const state: DaemonState = {
+export function createDaemonState(options: DaemonOptions): DaemonState {
+  return {
     options,
     syncing: new Set(),
     syncingFamilies: new Set(),
     lastRemoteSyncAt: new Map(),
+    storeLastRemoteSyncAt: new Map(),
+    storeIdleCycles: new Map(),
     remoteTimers: new Map(),
     pendingTimers: new Map(),
     trailingPending: new Set(),
@@ -161,6 +246,10 @@ export async function runDaemonLoop(options: DaemonOptions): Promise<number> {
     refreshPending: false,
     staleNotified: false,
   };
+}
+
+export async function runDaemonLoop(options: DaemonOptions): Promise<number> {
+  const state = createDaemonState(options);
 
   console.log(`sidecar daemon polling every ${options.intervalSeconds}s`);
   logSidecarEvent("daemon-start", {
@@ -236,25 +325,53 @@ function maybeAdoptNewerInstall(state: DaemonState, bootVersion: string): void {
   child.unref();
 }
 
-async function runCycle(state: DaemonState): Promise<void> {
+export type CycleDeps = {
+  sync?: (
+    state: DaemonState,
+    key: PeerKey,
+    trigger: string,
+    options?: { localOnly?: boolean; skipRemoteArm?: boolean },
+  ) => Promise<boolean>;
+  isDirty?: (key: PeerKey, sidecarPath?: string) => Promise<boolean>;
+  refsFingerprint?: (sidecarPath: string) => Promise<string | undefined>;
+  pruneWorktrees?: (sidecarPath: string) => Promise<void>;
+};
+
+export async function runCycle(state: DaemonState, deps: CycleDeps = {}): Promise<void> {
   const settings = readSettings();
   if (!settings.daemonEnabled) {
     logSidecarEvent("daemon-skip", { reason: "daemon-disabled" });
     return;
   }
 
+  const doSync = deps.sync ?? syncInstance;
+  const checkDirty = deps.isDirty ?? checkoutIsDirty;
+  const fingerprint = deps.refsFingerprint ?? repoRefsFingerprint;
+  const doPruneWorktrees = deps.pruneWorktrees ?? pruneCheckoutWorktrees;
+
   state.cycleCount += 1;
   let synced = 0;
   let failed = 0;
   let skipped = 0;
+
+  const live: SidecarInstance[] = [];
+  const prunedRemotes = new Set<string>();
   for (const instance of readInstances()) {
     const key: PeerKey = instance.configPath;
+    if (!fs.existsSync(instance.root)) {
+      // The checkout directory itself is gone (e.g. deleted worktree); drop it
+      // immediately instead of retrying forever.
+      pruneInstance(state, key, "directory-missing");
+      prunedRemotes.add(instance.remote);
+      skipped += 1;
+      continue;
+    }
     if (!fs.existsSync(instance.configPath)) {
       const misses = (state.misses.get(key) ?? 0) + 1;
       state.misses.set(key, misses);
       if (misses >= PRUNE_AFTER_MISSES) {
-        pruneInstance(key);
-        state.misses.delete(key);
+        pruneInstance(state, key, "config-missing");
+        prunedRemotes.add(instance.remote);
       } else {
         logSidecarEvent("daemon-skip", { ...peerFields(key), reason: "config-missing", misses });
       }
@@ -262,24 +379,76 @@ async function runCycle(state: DaemonState): Promise<void> {
       continue;
     }
     state.misses.delete(key);
-    if (state.cycleCount < (state.skipUntilCycle.get(key) ?? 0)) {
+    live.push(instance);
+  }
+
+  const groups = groupInstancesByStore(live);
+  // If any checkout was pruned this cycle, prune stale git worktree entries
+  // once per surviving shared store for the same remote so they stop showing up
+  // in `git worktree list` even if that store is currently idle.
+  if (prunedRemotes.size > 0) {
+    for (const group of groups) {
+      if (!prunedRemotes.has(group.representative.remote)) continue;
+      if (!hasGitMetadata(group.representative.sidecarPath)) continue;
+      await doPruneWorktrees(group.representative.sidecarPath);
+    }
+  }
+
+  for (const group of groups) {
+    const rep = group.representative;
+    const repKey: PeerKey = rep.configPath;
+    if (state.cycleCount < (state.skipUntilCycle.get(repKey) ?? 0)) {
+      skipped += 1 + group.siblings.length;
+      continue;
+    }
+
+    // Siblings sharing this Git store only need a local-only snapshot if they
+    // hold uncommitted edits. Clean siblings are left untouched — the single
+    // representative remote sync below fetches, merges all local inboxes, and
+    // settles any sibling that fell behind main.
+    let hadLocalActivity = false;
+    for (const sibling of group.siblings) {
+      const sibKey: PeerKey = sibling.configPath;
+      if (state.syncing.has(sibKey) || state.cycleCount < (state.skipUntilCycle.get(sibKey) ?? 0)) {
+        skipped += 1;
+        continue;
+      }
+      if (!(await checkDirty(sibKey, sibling.sidecarPath))) {
+        skipped += 1;
+        continue;
+      }
+      hadLocalActivity = true;
+      if (await doSync(state, sibKey, "cycle", { localOnly: true, skipRemoteArm: true })) {
+        synced += 1;
+      } else {
+        failed += 1;
+      }
+    }
+
+    const baseIntervalSeconds = scheduleFor(repKey, state.options).intervalSeconds;
+    const lastSyncAt = state.storeLastRemoteSyncAt.get(group.key) ?? state.lastRemoteSyncAt.get(repKey);
+    const idleCycles = hadLocalActivity ? 0 : (state.storeIdleCycles.get(group.key) ?? 0);
+    if (
+      !state.options.once &&
+      !hadLocalActivity &&
+      !isCycleDue(lastSyncAt, Date.now(), baseIntervalSeconds, state.options.intervalSeconds, idleCycles)
+    ) {
       skipped += 1;
       continue;
     }
-    // A peer asking for a longer interval than the daemon's is left alone
-    // until the next poll would be late for it: the wait is the peer's
-    // interval less the daemon's own cycle, so the round trip lands at the
-    // first poll inside the last cycle of that interval, never after it. A
-    // peer on the daemon's cadence has no slack and syncs every cycle, as it
-    // always did.
-    const last = state.lastRemoteSyncAt.get(key);
-    const slackMs = (scheduleFor(key, state.options).intervalSeconds - state.options.intervalSeconds) * 1000;
-    if (last !== undefined && slackMs > 0 && Date.now() - last < slackMs) {
-      skipped += 1;
-      continue;
-    }
-    if (await syncInstance(state, key, "cycle")) {
+
+    const before = await fingerprint(rep.sidecarPath);
+    const ok = await doSync(state, repKey, "cycle");
+    state.storeLastRemoteSyncAt.set(group.key, Date.now());
+    if (ok) {
       synced += 1;
+      const after = await fingerprint(rep.sidecarPath);
+      if (hadLocalActivity || before === undefined || after === undefined || before !== after) {
+        state.storeIdleCycles.set(group.key, 0);
+      } else {
+        const nextIdle = Math.min((state.storeIdleCycles.get(group.key) ?? 0) + 1, MAX_IDLE_BACKOFF_STEPS);
+        state.storeIdleCycles.set(group.key, nextIdle);
+      }
     } else {
       failed += 1;
     }
@@ -287,9 +456,38 @@ async function runCycle(state: DaemonState): Promise<void> {
   logSidecarEvent("daemon-cycle", { synced, failed, skipped });
 }
 
-function pruneInstance(key: PeerKey): void {
+function pruneInstance(state: DaemonState, key: PeerKey, reason: "config-missing" | "directory-missing"): void {
   unregisterInstance(key);
-  logSidecarEvent("daemon-prune", { ...peerFields(key), reason: "config-missing" });
+  state.misses.delete(key);
+  state.failures.delete(key);
+  state.skipUntilCycle.delete(key);
+  state.lastRemoteSyncAt.delete(key);
+  state.trailingPending.delete(key);
+  clearTimeout(state.remoteTimers.get(key)?.timer);
+  state.remoteTimers.delete(key);
+  clearTimeout(state.pendingTimers.get(key));
+  state.pendingTimers.delete(key);
+  const watcher = state.watchers.get(key);
+  if (watcher) {
+    state.watchers.delete(key);
+    void watcher.close().catch(() => undefined);
+  }
+  logSidecarEvent("daemon-prune", { ...peerFields(key), reason });
+}
+
+async function pruneCheckoutWorktrees(sidecarPath: string): Promise<void> {
+  await runChild("git", ["-C", sidecarPath, "worktree", "prune", "--expire", "now"], { timeoutMs: 30_000 });
+}
+
+async function repoRefsFingerprint(sidecarPath: string): Promise<string | undefined> {
+  if (!hasGitMetadata(sidecarPath)) return undefined;
+  const result = await runChild(
+    "git",
+    ["-C", sidecarPath, "--no-optional-locks", "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/remotes/origin/"],
+    { timeoutMs: 30_000 },
+  );
+  if (result.status !== 0) return undefined;
+  return result.stdout;
 }
 
 // The newest install wins: a repo whose project-local sidecar is ahead of the
@@ -299,11 +497,18 @@ async function syncInstance(
   state: DaemonState,
   key: PeerKey,
   trigger: string,
-  options: { localOnly?: boolean } = {},
+  options: { localOnly?: boolean; skipRemoteArm?: boolean } = {},
 ): Promise<boolean> {
   if (state.syncing.has(key)) return false;
   const root = peerRoot(key);
+  if (!fs.existsSync(root)) {
+    pruneInstance(state, key, "directory-missing");
+    return false;
+  }
+  if (!fs.existsSync(key)) return false;
   const peer = peerName(key);
+  const instanceSidecarPath = readInstances().find((instance) => instance.configPath === key)?.sidecarPath;
+  const storeKey = storeGroupKey(key, instanceSidecarPath);
   // Working copies of one repo share a sidecar clone and therefore one sync
   // lock. Two syncing at once means the loser — soft, because the daemon issued
   // it — quietly does nothing and reports success, stranding whatever it was
@@ -323,10 +528,13 @@ async function syncInstance(
   }
   state.syncing.add(key);
   state.syncingFamilies.add(family);
+  if (trigger !== "cycle") state.storeIdleCycles.set(storeKey, 0);
   // Stamped on the attempt, not the outcome: a remote that is failing must not
   // be retried at the settle cadence.
   if (!options.localOnly) {
-    state.lastRemoteSyncAt.set(key, Date.now());
+    const now = Date.now();
+    state.lastRemoteSyncAt.set(key, now);
+    state.storeLastRemoteSyncAt.set(storeKey, now);
     clearTimeout(state.remoteTimers.get(key)?.timer);
     state.remoteTimers.delete(key);
   }
@@ -374,7 +582,11 @@ async function syncInstance(
       }
       // A failed round trip counts from when it gave up, so the follow-up
       // below settles locally rather than retrying a failing remote at once.
-      if (!options.localOnly) state.lastRemoteSyncAt.set(key, Date.now());
+      if (!options.localOnly) {
+        const now = Date.now();
+        state.lastRemoteSyncAt.set(key, now);
+        state.storeLastRemoteSyncAt.set(storeKey, now);
+      }
       logSidecarEvent("failure", {
         command: "daemon",
         ...peerFields(key),
@@ -389,7 +601,7 @@ async function syncInstance(
   } finally {
     state.syncing.delete(key);
     state.syncingFamilies.delete(family);
-    if (options.localOnly) armRemoteSync(state, key);
+    if (options.localOnly && !options.skipRemoteArm) armRemoteSync(state, key);
   }
   if (succeeded) {
     if (!options.localOnly) armReviewDue(state, key, "after-sync");
@@ -439,10 +651,10 @@ async function syncIfDirty(state: DaemonState, key: PeerKey, trigger: string): P
   void syncInstance(state, key, trigger, { localOnly: !remoteIsDue(state, key) });
 }
 
-async function checkoutIsDirty(key: PeerKey): Promise<boolean> {
-  const sidecarPath = readInstances().find((instance) => instance.configPath === key)?.sidecarPath;
+async function checkoutIsDirty(key: PeerKey, knownSidecarPath?: string): Promise<boolean> {
+  const sidecarPath = knownSidecarPath ?? readInstances().find((instance) => instance.configPath === key)?.sidecarPath;
   if (!sidecarPath || !fs.existsSync(sidecarPath)) return false;
-  const result = await runChild("git", ["-C", sidecarPath, "status", "--porcelain"], { timeoutMs: 30_000 });
+  const result = await runChild("git", ["-C", sidecarPath, "--no-optional-locks", "status", "--porcelain"], { timeoutMs: 30_000 });
   // A checkout git cannot read is not known to be clean. Syncing it costs one
   // attempt that reports what is wrong; calling it clean would drop the edit
   // that woke us.

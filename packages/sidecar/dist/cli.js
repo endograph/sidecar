@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { createRequire } from "node:module";
 var __create = Object.create;
 var __getProtoOf = Object.getPrototypeOf;
 var __defProp = Object.defineProperty;
@@ -19,33 +18,31 @@ var __toESM = (mod, isNodeMode, target) => {
       return cached;
   }
   target = mod != null ? __create(__getProtoOf(mod)) : {};
-  const to = isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target;
-  for (let key of __getOwnPropNames(mod))
-    if (!__hasOwnProp.call(to, key))
-      __defProp(to, key, {
-        get: __accessProp.bind(mod, key),
-        enumerable: true
-      });
+  const to = isNodeMode || !mod || !mod.__esModule || !__hasOwnProp.call(mod, "default") ? __defProp(target, "default", { value: mod, enumerable: true }) : target;
+  if (mod && typeof mod === "object" || typeof mod === "function") {
+    for (let key of __getOwnPropNames(mod))
+      if (!__hasOwnProp.call(to, key))
+        __defProp(to, key, {
+          get: __accessProp.bind(mod, key),
+          enumerable: true
+        });
+  }
   if (canCache)
     cache.set(mod, to);
   return to;
 };
 var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
-var __returnValue = (v) => v;
-function __exportSetter(name, newValue) {
-  this[name] = __returnValue.bind(null, newValue);
-}
-var __export = (target, all) => {
-  for (var name in all)
-    __defProp(target, name, {
-      get: all[name],
-      enumerable: true,
-      configurable: true,
-      set: __exportSetter.bind(all, name)
-    });
+var __esm = (fn, res, err) => () => {
+  if (fn)
+    try {
+      res = fn(fn = 0);
+    } catch (e) {
+      err = [e];
+    }
+  if (err)
+    throw err[0];
+  return res;
 };
-var __esm = (fn, res) => () => (fn && (res = fn(fn = 0)), res);
-var __require = /* @__PURE__ */ createRequire(import.meta.url);
 
 // src/color.ts
 function colorLevel(stream = process.stdout) {
@@ -824,35 +821,35 @@ function extractValue(str, ptr, end, depth, integersAsBigInt) {
   }
   let c = str[ptr];
   if (c === "[" || c === "{") {
-    let [value, endPtr2] = c === "[" ? parseArray(str, ptr, depth, integersAsBigInt) : parseInlineTable(str, ptr, depth, integersAsBigInt);
+    let [value, endPtr] = c === "[" ? parseArray(str, ptr, depth, integersAsBigInt) : parseInlineTable(str, ptr, depth, integersAsBigInt);
     if (end) {
-      endPtr2 = skipVoid(str, endPtr2);
-      if (str[endPtr2] === ",")
-        endPtr2++;
-      else if (str[endPtr2] !== end) {
+      endPtr = skipVoid(str, endPtr);
+      if (str[endPtr] === ",")
+        endPtr++;
+      else if (str[endPtr] !== end) {
         throw new TomlError("expected comma or end of structure", {
           toml: str,
-          ptr: endPtr2
+          ptr: endPtr
         });
       }
     }
-    return [value, endPtr2];
+    return [value, endPtr];
   }
   if (c === '"' || c === "'") {
-    let [parsed, endPtr2] = parseString(str, ptr);
+    let [parsed, endPtr] = parseString(str, ptr);
     if (end) {
-      endPtr2 = skipVoid(str, endPtr2);
-      if (str[endPtr2] && str[endPtr2] !== "," && str[endPtr2] !== end && str[endPtr2] !== `
-` && str[endPtr2] !== "\r") {
+      endPtr = skipVoid(str, endPtr);
+      if (str[endPtr] && str[endPtr] !== "," && str[endPtr] !== end && str[endPtr] !== `
+` && str[endPtr] !== "\r") {
         throw new TomlError("unexpected character encountered", {
           toml: str,
-          ptr: endPtr2
+          ptr: endPtr
         });
       }
-      if (str[endPtr2] === ",")
-        endPtr2++;
+      if (str[endPtr] === ",")
+        endPtr++;
     }
-    return [parsed, endPtr2];
+    return [parsed, endPtr];
   }
   let endPtr = skipUntil(str, ptr, ",", end);
   let slice = sliceAndTrimEndOf(str, ptr, endPtr - (str[endPtr - 1] === "," ? 1 : 0));
@@ -1357,6 +1354,10 @@ function treeOf(repo, ref) {
   return git(repo, ["rev-parse", `${ref}^{tree}`]).stdout.trim();
 }
 function emptyTree(repo) {
+  const metadata = resolveGitMetadata(repo);
+  if (metadata && fs3.existsSync(path3.join(metadata.commonDir, "objects", EMPTY_TREE_SHA1.slice(0, 2), EMPTY_TREE_SHA1.slice(2)))) {
+    return EMPTY_TREE_SHA1;
+  }
   return git(repo, ["mktree"], { input: "" }).stdout.trim();
 }
 function gitToplevel(cwd) {
@@ -1387,13 +1388,93 @@ function isGitIgnored(root, relativePath) {
 function isGitTracked(root, relativePath) {
   return git(root, ["ls-files", "--error-unmatch", "--", relativePath], { check: false }).status === 0;
 }
+function resolveGitMetadata(repo) {
+  if (process.env.GIT_DIR || process.env.GIT_COMMON_DIR || process.env.GIT_WORK_TREE)
+    return;
+  const dotGit = path3.join(repo, ".git");
+  let stat;
+  try {
+    stat = fs3.statSync(dotGit);
+  } catch {
+    return;
+  }
+  let resolvedGitDir;
+  let isLinkedWorktree = false;
+  if (stat.isDirectory()) {
+    resolvedGitDir = path3.resolve(dotGit);
+  } else if (stat.isFile()) {
+    let text;
+    try {
+      text = fs3.readFileSync(dotGit, "utf8");
+    } catch {
+      return;
+    }
+    const match = /^gitdir:\s*(.+?)\s*$/m.exec(text);
+    if (!match)
+      return;
+    resolvedGitDir = path3.resolve(repo, match[1]);
+    isLinkedWorktree = true;
+  } else {
+    return;
+  }
+  if (!hasValidHeadFile(resolvedGitDir))
+    return;
+  let commonDir = resolvedGitDir;
+  const commondirFile = path3.join(resolvedGitDir, "commondir");
+  try {
+    const raw = fs3.readFileSync(commondirFile, "utf8").trim();
+    if (raw)
+      commonDir = path3.resolve(resolvedGitDir, raw);
+  } catch {}
+  if (!fs3.existsSync(path3.join(commonDir, "objects")))
+    return;
+  return { gitDir: resolvedGitDir, commonDir, isLinkedWorktree };
+}
+function hasValidHeadFile(dir) {
+  try {
+    const head = fs3.readFileSync(path3.join(dir, "HEAD"), "utf8").trim();
+    return /^ref:\s+\S+$/.test(head) || /^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(head);
+  } catch {
+    return false;
+  }
+}
+function sidecarCommonGitDir(sidecarPath) {
+  const metadata = resolveGitMetadata(sidecarPath);
+  return metadata ? realpathOr(metadata.commonDir) : undefined;
+}
+function isPrimaryGitCheckout(sidecarPath) {
+  const metadata = resolveGitMetadata(sidecarPath);
+  return Boolean(metadata && !metadata.isLinkedWorktree);
+}
+function currentBranch(repo) {
+  const metadata = resolveGitMetadata(repo);
+  if (metadata) {
+    try {
+      const head = fs3.readFileSync(path3.join(metadata.gitDir, "HEAD"), "utf8").trim();
+      if (head.startsWith("ref: refs/heads/")) {
+        const branch = head.slice("ref: refs/heads/".length);
+        if (branch && branch !== ".invalid")
+          return branch;
+      } else if (/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(head)) {
+        return "";
+      }
+    } catch {}
+  }
+  return git(repo, ["branch", "--show-current"]).stdout.trim();
+}
 function gitCommonDirOptional(root) {
+  const metadata = resolveGitMetadata(root);
+  if (metadata)
+    return metadata.commonDir;
   const result = gitRaw(["-C", root, "rev-parse", "--git-common-dir"], { check: false });
   if (result.status !== 0)
     return;
   return path3.resolve(root, result.stdout.trim());
 }
 function gitDir(repo) {
+  const metadata = resolveGitMetadata(repo);
+  if (metadata)
+    return metadata.gitDir;
   const result = git(repo, ["rev-parse", "--git-dir"]).stdout.trim();
   return path3.isAbsolute(result) ? result : path3.resolve(repo, result);
 }
@@ -1401,7 +1482,7 @@ function hasGitMetadata(repo) {
   return fs3.existsSync(path3.join(repo, ".git"));
 }
 function isDirty(repo) {
-  return Boolean(git(repo, ["status", "--porcelain"]).stdout.trim());
+  return Boolean(git(repo, ["--no-optional-locks", "status", "--porcelain"]).stdout.trim());
 }
 function ensureClean(repo) {
   if (isDirty(repo))
@@ -1412,10 +1493,14 @@ function sidecarIdentity() {
 }
 function ensureCommitIdentity(repo) {
   const { name, email } = sidecarIdentity();
-  if (git(repo, ["config", "user.name"], { check: false }).status !== 0) {
+  const configured = git(repo, ["config", "--get-regexp", "^user\\.(name|email)$"], { check: false });
+  const lines = configured.status === 0 ? configured.stdout.split(/\r?\n/) : [];
+  const hasName = lines.some((line) => line === "user.name" || line.startsWith("user.name "));
+  const hasEmail = lines.some((line) => line === "user.email" || line.startsWith("user.email "));
+  if (!hasName) {
     git(repo, ["config", "user.name", name]);
   }
-  if (git(repo, ["config", "user.email"], { check: false }).status !== 0) {
+  if (!hasEmail) {
     git(repo, ["config", "user.email", email]);
   }
 }
@@ -1438,12 +1523,23 @@ function jjDefaultWorkspace(root) {
   }
 }
 function gitMainWorktree(root) {
+  const metadata = resolveGitMetadata(root);
+  if (metadata) {
+    if (!metadata.isLinkedWorktree)
+      return root;
+    if (path3.basename(metadata.commonDir) === ".git") {
+      const mainRoot = path3.dirname(metadata.commonDir);
+      if (fs3.existsSync(path3.join(mainRoot, ".git")))
+        return mainRoot;
+    }
+  }
   const result = git(root, ["worktree", "list", "--porcelain"], { check: false });
   if (result.status !== 0)
     return;
   const entry = result.stdout.split(/\r?\n/).find((line) => line.startsWith("worktree "));
   return entry?.slice("worktree ".length).trim() || undefined;
 }
+var EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 var init_git = __esm(() => {
   init_util();
 });
@@ -1813,7 +1909,7 @@ var init_health = __esm(() => {
 });
 
 // ../../node_modules/.bun/picomatch@4.0.5/node_modules/picomatch/lib/constants.js
-var require_constants = __commonJS((exports, module) => {
+var require_constants = __commonJS(function(exports, module) {
   var WIN_SLASH = "\\\\/";
   var WIN_NO_SLASH = `[^${WIN_SLASH}]`;
   var DEFAULT_MAX_EXTGLOB_RECURSION = 0;
@@ -1958,7 +2054,7 @@ var require_constants = __commonJS((exports, module) => {
 });
 
 // ../../node_modules/.bun/picomatch@4.0.5/node_modules/picomatch/lib/utils.js
-var require_utils = __commonJS((exports) => {
+var require_utils = __commonJS(function(exports) {
   var {
     REGEX_BACKSLASH,
     REGEX_REMOVE_BACKSLASH,
@@ -2010,8 +2106,8 @@ var require_utils = __commonJS((exports) => {
     }
     return output;
   };
-  exports.basename = (path4, { windows } = {}) => {
-    const segs = path4.split(windows ? /[\\/]/ : "/");
+  exports.basename = (path, { windows } = {}) => {
+    const segs = path.split(windows ? /[\\/]/ : "/");
     const last = segs[segs.length - 1];
     if (last === "") {
       return segs[segs.length - 2];
@@ -2021,7 +2117,7 @@ var require_utils = __commonJS((exports) => {
 });
 
 // ../../node_modules/.bun/picomatch@4.0.5/node_modules/picomatch/lib/scan.js
-var require_scan = __commonJS((exports, module) => {
+var require_scan = __commonJS(function(exports, module) {
   var utils = require_utils();
   var {
     CHAR_ASTERISK,
@@ -2040,8 +2136,8 @@ var require_scan = __commonJS((exports, module) => {
     CHAR_RIGHT_PARENTHESES,
     CHAR_RIGHT_SQUARE_BRACKET
   } = require_constants();
-  var isPathSeparator = (code2) => {
-    return code2 === CHAR_FORWARD_SLASH || code2 === CHAR_BACKWARD_SLASH;
+  var isPathSeparator = (code) => {
+    return code === CHAR_FORWARD_SLASH || code === CHAR_BACKWARD_SLASH;
   };
   var depth = (token) => {
     if (token.isPrefix !== true) {
@@ -2071,38 +2167,38 @@ var require_scan = __commonJS((exports, module) => {
     let finished = false;
     let braces = 0;
     let prev;
-    let code2;
+    let code;
     let token = { value: "", depth: 0, isGlob: false };
     const eos = () => index >= length;
     const peek = () => str.charCodeAt(index + 1);
     const advance = () => {
-      prev = code2;
+      prev = code;
       return str.charCodeAt(++index);
     };
     while (index < length) {
-      code2 = advance();
+      code = advance();
       let next;
-      if (code2 === CHAR_BACKWARD_SLASH) {
+      if (code === CHAR_BACKWARD_SLASH) {
         backslashes = token.backslashes = true;
-        code2 = advance();
-        if (code2 === CHAR_LEFT_CURLY_BRACE) {
+        code = advance();
+        if (code === CHAR_LEFT_CURLY_BRACE) {
           braceEscaped = true;
         }
         continue;
       }
-      if (braceEscaped === true || code2 === CHAR_LEFT_CURLY_BRACE) {
+      if (braceEscaped === true || code === CHAR_LEFT_CURLY_BRACE) {
         braces++;
-        while (eos() !== true && (code2 = advance())) {
-          if (code2 === CHAR_BACKWARD_SLASH) {
+        while (eos() !== true && (code = advance())) {
+          if (code === CHAR_BACKWARD_SLASH) {
             backslashes = token.backslashes = true;
             advance();
             continue;
           }
-          if (code2 === CHAR_LEFT_CURLY_BRACE) {
+          if (code === CHAR_LEFT_CURLY_BRACE) {
             braces++;
             continue;
           }
-          if (braceEscaped !== true && code2 === CHAR_DOT && (code2 = advance()) === CHAR_DOT) {
+          if (braceEscaped !== true && code === CHAR_DOT && (code = advance()) === CHAR_DOT) {
             isBrace = token.isBrace = true;
             isGlob = token.isGlob = true;
             finished = true;
@@ -2111,7 +2207,7 @@ var require_scan = __commonJS((exports, module) => {
             }
             break;
           }
-          if (braceEscaped !== true && code2 === CHAR_COMMA) {
+          if (braceEscaped !== true && code === CHAR_COMMA) {
             isBrace = token.isBrace = true;
             isGlob = token.isGlob = true;
             finished = true;
@@ -2120,7 +2216,7 @@ var require_scan = __commonJS((exports, module) => {
             }
             break;
           }
-          if (code2 === CHAR_RIGHT_CURLY_BRACE) {
+          if (code === CHAR_RIGHT_CURLY_BRACE) {
             braces--;
             if (braces === 0) {
               braceEscaped = false;
@@ -2135,7 +2231,7 @@ var require_scan = __commonJS((exports, module) => {
         }
         break;
       }
-      if (code2 === CHAR_FORWARD_SLASH) {
+      if (code === CHAR_FORWARD_SLASH) {
         slashes.push(index);
         tokens.push(token);
         token = { value: "", depth: 0, isGlob: false };
@@ -2149,22 +2245,22 @@ var require_scan = __commonJS((exports, module) => {
         continue;
       }
       if (opts.noext !== true) {
-        const isExtglobChar = code2 === CHAR_PLUS || code2 === CHAR_AT || code2 === CHAR_ASTERISK || code2 === CHAR_QUESTION_MARK || code2 === CHAR_EXCLAMATION_MARK;
+        const isExtglobChar = code === CHAR_PLUS || code === CHAR_AT || code === CHAR_ASTERISK || code === CHAR_QUESTION_MARK || code === CHAR_EXCLAMATION_MARK;
         if (isExtglobChar === true && peek() === CHAR_LEFT_PARENTHESES) {
           isGlob = token.isGlob = true;
           isExtglob = token.isExtglob = true;
           finished = true;
-          if (code2 === CHAR_EXCLAMATION_MARK && index === start) {
+          if (code === CHAR_EXCLAMATION_MARK && index === start) {
             negatedExtglob = true;
           }
           if (scanToEnd === true) {
-            while (eos() !== true && (code2 = advance())) {
-              if (code2 === CHAR_BACKWARD_SLASH) {
+            while (eos() !== true && (code = advance())) {
+              if (code === CHAR_BACKWARD_SLASH) {
                 backslashes = token.backslashes = true;
-                code2 = advance();
+                code = advance();
                 continue;
               }
-              if (code2 === CHAR_RIGHT_PARENTHESES) {
+              if (code === CHAR_RIGHT_PARENTHESES) {
                 isGlob = token.isGlob = true;
                 finished = true;
                 break;
@@ -2175,7 +2271,7 @@ var require_scan = __commonJS((exports, module) => {
           break;
         }
       }
-      if (code2 === CHAR_ASTERISK) {
+      if (code === CHAR_ASTERISK) {
         if (prev === CHAR_ASTERISK)
           isGlobstar = token.isGlobstar = true;
         isGlob = token.isGlob = true;
@@ -2185,7 +2281,7 @@ var require_scan = __commonJS((exports, module) => {
         }
         break;
       }
-      if (code2 === CHAR_QUESTION_MARK) {
+      if (code === CHAR_QUESTION_MARK) {
         isGlob = token.isGlob = true;
         finished = true;
         if (scanToEnd === true) {
@@ -2193,7 +2289,7 @@ var require_scan = __commonJS((exports, module) => {
         }
         break;
       }
-      if (code2 === CHAR_LEFT_SQUARE_BRACKET) {
+      if (code === CHAR_LEFT_SQUARE_BRACKET) {
         while (eos() !== true && (next = advance())) {
           if (next === CHAR_BACKWARD_SLASH) {
             backslashes = token.backslashes = true;
@@ -2212,21 +2308,21 @@ var require_scan = __commonJS((exports, module) => {
         }
         break;
       }
-      if (opts.nonegate !== true && code2 === CHAR_EXCLAMATION_MARK && index === start) {
+      if (opts.nonegate !== true && code === CHAR_EXCLAMATION_MARK && index === start) {
         negated = token.negated = true;
         start++;
         continue;
       }
-      if (opts.noparen !== true && code2 === CHAR_LEFT_PARENTHESES) {
+      if (opts.noparen !== true && code === CHAR_LEFT_PARENTHESES) {
         isGlob = token.isGlob = true;
         if (scanToEnd === true) {
-          while (eos() !== true && (code2 = advance())) {
-            if (code2 === CHAR_LEFT_PARENTHESES) {
+          while (eos() !== true && (code = advance())) {
+            if (code === CHAR_LEFT_PARENTHESES) {
               backslashes = token.backslashes = true;
-              code2 = advance();
+              code = advance();
               continue;
             }
-            if (code2 === CHAR_RIGHT_PARENTHESES) {
+            if (code === CHAR_RIGHT_PARENTHESES) {
               finished = true;
               break;
             }
@@ -2292,7 +2388,7 @@ var require_scan = __commonJS((exports, module) => {
     };
     if (opts.tokens === true) {
       state.maxDepth = 0;
-      if (!isPathSeparator(code2)) {
+      if (!isPathSeparator(code)) {
         tokens.push(token);
       }
       state.tokens = tokens;
@@ -2336,7 +2432,7 @@ var require_scan = __commonJS((exports, module) => {
 });
 
 // ../../node_modules/.bun/picomatch@4.0.5/node_modules/picomatch/lib/parse.js
-var require_parse = __commonJS((exports, module) => {
+var require_parse = __commonJS(function(exports, module) {
   var constants = require_constants();
   var utils = require_utils();
   var {
@@ -2523,7 +2619,7 @@ var require_parse = __commonJS((exports, module) => {
       if (!match || match.type !== "*") {
         return;
       }
-      const branches = splitTopLevel(match.body).map((branch2) => branch2.trim());
+      const branches = splitTopLevel(match.body).map((branch) => branch.trim());
       if (branches.length !== 1) {
         return;
       }
@@ -2586,7 +2682,7 @@ var require_parse = __commonJS((exports, module) => {
     }
     return { risky: false };
   };
-  var parse2 = (input, options) => {
+  var parse = (input, options) => {
     if (typeof input !== "string") {
       throw new TypeError("Expected a string");
     }
@@ -2616,8 +2712,8 @@ var require_parse = __commonJS((exports, module) => {
       STAR,
       START_ANCHOR
     } = PLATFORM_CHARS;
-    const globstar = (opts2) => {
-      return `(${capture}(?:(?!${START_ANCHOR}${opts2.dot ? DOTS_SLASH : DOT_LITERAL}).)*?)`;
+    const globstar = (opts) => {
+      return `(${capture}(?:(?!${START_ANCHOR}${opts.dot ? DOTS_SLASH : DOT_LITERAL}).)*?)`;
     };
     const nodot = opts.dot ? "" : NO_DOT;
     const qmarkNoDot = opts.dot ? QMARK : QMARK_NO_DOT;
@@ -2656,8 +2752,8 @@ var require_parse = __commonJS((exports, module) => {
     const peek = state.peek = (n = 1) => input[state.index + n];
     const advance = state.advance = () => input[++state.index] || "";
     const remaining = () => input.slice(state.index + 1);
-    const consume = (value2 = "", num = 0) => {
-      state.consumed += value2;
+    const consume = (value = "", num = 0) => {
+      state.consumed += value;
       state.index += num;
     };
     const append = (token) => {
@@ -2712,8 +2808,8 @@ var require_parse = __commonJS((exports, module) => {
       tokens.push(tok);
       prev = tok;
     };
-    const extglobOpen = (type, value2) => {
-      const token = { ...EXTGLOB_CHARS[value2], conditions: 1, inner: "" };
+    const extglobOpen = (type, value) => {
+      const token = { ...EXTGLOB_CHARS[value], conditions: 1, inner: "" };
       token.prev = prev;
       token.parens = state.parens;
       token.output = state.output;
@@ -2721,7 +2817,7 @@ var require_parse = __commonJS((exports, module) => {
       token.tokensIndex = tokens.length;
       const output = (opts.capture ? "(" : "") + token.open;
       increment("parens");
-      push({ type, value: value2, output: state.output ? "" : ONE_CHAR });
+      push({ type, value, output: state.output ? "" : ONE_CHAR });
       push({ type: "paren", extglob: true, value: advance(), output });
       extglobs.push(token);
     };
@@ -2757,7 +2853,7 @@ var require_parse = __commonJS((exports, module) => {
           output = token.close = `)$))${extglobStar}`;
         }
         if (token.inner.includes("*") && (rest = remaining()) && /^\.[^\\/.]+$/.test(rest)) {
-          const expression = parse2(rest, { ...options, fastpaths: false }).output;
+          const expression = parse(rest, { ...options, fastpaths: false }).output;
           output = token.close = `)${expression})${extglobStar})`;
         }
         if (token.prev.type === "bos") {
@@ -2855,8 +2951,8 @@ var require_parse = __commonJS((exports, module) => {
             if (inner.includes(":")) {
               const idx = prev.value.lastIndexOf("[");
               const pre = prev.value.slice(0, idx);
-              const rest2 = prev.value.slice(idx + 2);
-              const posix = POSIX_REGEX_SOURCE[rest2];
+              const rest = prev.value.slice(idx + 2);
+              const posix = POSIX_REGEX_SOURCE[rest];
               if (posix) {
                 prev.value = pre + posix;
                 state.backtrack = true;
@@ -3283,7 +3379,7 @@ var require_parse = __commonJS((exports, module) => {
     }
     return state;
   };
-  parse2.fastpaths = (input, options) => {
+  parse.fastpaths = (input, options) => {
     const opts = { ...options };
     const max = typeof opts.maxLength === "number" ? Math.min(MAX_LENGTH, opts.maxLength) : MAX_LENGTH;
     const len = input.length;
@@ -3310,10 +3406,10 @@ var require_parse = __commonJS((exports, module) => {
     if (opts.capture) {
       star = `(${star})`;
     }
-    const globstar = (opts2) => {
-      if (opts2.noglobstar === true)
+    const globstar = (opts) => {
+      if (opts.noglobstar === true)
         return star;
-      return `(${capture}(?:(?!${START_ANCHOR}${opts2.dot ? DOTS_SLASH : DOT_LITERAL}).)*?)`;
+      return `(${capture}(?:(?!${START_ANCHOR}${opts.dot ? DOTS_SLASH : DOT_LITERAL}).)*?)`;
     };
     const create = (str) => {
       switch (str) {
@@ -3337,10 +3433,10 @@ var require_parse = __commonJS((exports, module) => {
           const match = /^(.*?)\.(\w+)$/.exec(str);
           if (!match)
             return;
-          const source2 = create(match[1]);
-          if (!source2)
+          const source = create(match[1]);
+          if (!source)
             return;
-          return source2 + DOT_LITERAL + match[2];
+          return source + DOT_LITERAL + match[2];
         }
       }
     };
@@ -3351,13 +3447,13 @@ var require_parse = __commonJS((exports, module) => {
     }
     return source;
   };
-  module.exports = parse2;
+  module.exports = parse;
 });
 
 // ../../node_modules/.bun/picomatch@4.0.5/node_modules/picomatch/lib/picomatch.js
-var require_picomatch = __commonJS((exports, module) => {
+var require_picomatch = __commonJS(function(exports, module) {
   var scan = require_scan();
-  var parse2 = require_parse();
+  var parse = require_parse();
   var utils = require_utils();
   var constants = require_constants();
   var isObject = (val) => val && typeof val === "object" && !Array.isArray(val);
@@ -3366,9 +3462,9 @@ var require_picomatch = __commonJS((exports, module) => {
       const fns = glob.map((input) => picomatch(input, options, returnState));
       const arrayMatcher = (str) => {
         for (const isMatch of fns) {
-          const state2 = isMatch(str);
-          if (state2)
-            return state2;
+          const state = isMatch(str);
+          if (state)
+            return state;
         }
         return false;
       };
@@ -3447,7 +3543,7 @@ var require_picomatch = __commonJS((exports, module) => {
   picomatch.parse = (pattern, options) => {
     if (Array.isArray(pattern))
       return pattern.map((p) => picomatch.parse(p, options));
-    return parse2(pattern, { ...options, fastpaths: false });
+    return parse(pattern, { ...options, fastpaths: false });
   };
   picomatch.scan = (input, options) => scan(input, options);
   picomatch.compileRe = (state, options, returnOutput = false, returnState = false) => {
@@ -3473,10 +3569,10 @@ var require_picomatch = __commonJS((exports, module) => {
     }
     let parsed = { negated: false, fastpaths: true };
     if (options.fastpaths !== false && (input[0] === "." || input[0] === "*")) {
-      parsed.output = parse2.fastpaths(input, options);
+      parsed.output = parse.fastpaths(input, options);
     }
     if (!parsed.output) {
-      parsed = parse2(input, options);
+      parsed = parse(input, options);
     }
     return picomatch.compileRe(parsed, options, returnOutput, returnState);
   };
@@ -3495,7 +3591,7 @@ var require_picomatch = __commonJS((exports, module) => {
 });
 
 // ../../node_modules/.bun/picomatch@4.0.5/node_modules/picomatch/index.js
-var require_picomatch2 = __commonJS((exports, module) => {
+var require_picomatch2 = __commonJS(function(exports, module) {
   var pico = require_picomatch();
   var utils = require_utils();
   function picomatch(glob, options, returnState = false) {
@@ -4109,8 +4205,8 @@ function acquireRegistryLock() {
         acquired = true;
         return () => removeRegistryLockOwner(lockDir, owner);
       } catch (error) {
-        const code2 = error.code;
-        if (code2 !== "EEXIST" && code2 !== "ENOTEMPTY" && code2 !== "EPERM" && code2 !== "EACCES")
+        const code = error.code;
+        if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "EPERM" && code !== "EACCES")
           throw error;
       }
       reapRegistryLock(lockDir);
@@ -4137,8 +4233,8 @@ function removeEmptyRegistryLock(lockDir) {
   try {
     fs6.rmdirSync(lockDir);
   } catch (error) {
-    const code2 = error.code;
-    if (code2 !== "ENOENT" && code2 !== "ENOTEMPTY" && code2 !== "EEXIST")
+    const code = error.code;
+    if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST")
       throw error;
   }
 }
@@ -4184,7 +4280,7 @@ function registerCurrentInstance(root, config, options) {
   const configPath = peerConfigPath(root, config.peer);
   const inbox = hasGitMetadata(sidecarPath) ? expandInbox(config, sidecarPath) : expandInbox(config);
   updateInstances((existing) => {
-    const previous = existing.find((instance2) => sameConfigPath(instance2.configPath, configPath));
+    const previous = existing.find((instance) => sameConfigPath(instance.configPath, configPath));
     const timestamp = nowIso();
     const instance = {
       root,
@@ -4228,7 +4324,7 @@ function instanceStatus(instance) {
     const branch = git(instance.sidecarPath, ["branch", "--show-current"], { check: false });
     if (branch.status === 0)
       currentBranch = branch.stdout.trim();
-    const status = git(instance.sidecarPath, ["status", "--porcelain"], { check: false });
+    const status = git(instance.sidecarPath, ["--no-optional-locks", "status", "--porcelain"], { check: false });
     if (status.status === 0)
       dirty = status.stdout.trim() ? "yes" : "no";
   }
@@ -5187,35 +5283,41 @@ function syncProject(root, config, options) {
   bindReviewPolicy(sidecarPath, config);
   const inbox = expandInbox(config, sidecarPath);
   ensureCommitIdentity(sidecarPath);
-  ensureRedactionFilter(sidecarPath, config.redaction, config);
+  const filterRewired = ensureRedactionFilter(sidecarPath, config.redaction, config);
   ensureInboxBranch(sidecarPath, config, inbox);
   stage("snapshot");
   if (options.snapshot) {
-    snapshot(sidecarPath, root, inbox, options.message, config.redaction, config);
+    snapshot(sidecarPath, root, inbox, options.message, config.redaction, config, { filterRewired });
   }
+  let settledMainTip;
   const siblings = siblingCheckouts(sidecarPath, config);
   if (siblings.length || !options.remote) {
     stage("merge-local");
     mergeInboxBranches(sidecarPath, config, { forkFiles: true, push: false, remote: false });
     stage("settle");
-    settleCheckouts(sidecarPath, config, inbox, siblings);
+    settledMainTip = settleCheckouts(sidecarPath, config, inbox, siblings);
   }
   if (!options.remote)
     return {};
   if (reviewRequired(config)) {
-    return publishReviewed(root, sidecarPath, config, inbox, siblings, stage, options.reviewFloor ?? false);
+    return publishReviewed(root, sidecarPath, config, inbox, siblings, stage, options.reviewFloor ?? false, settledMainTip);
   }
   stage("push-inbox");
-  syncBranchBeforePush(sidecarPath, inbox, config);
-  pushBranch(sidecarPath, inbox);
+  fetch(sidecarPath, true);
+  const inboxUpToDate = syncBranchBeforePush(sidecarPath, inbox, config, { fetched: true });
+  if (!inboxUpToDate) {
+    pushBranch(sidecarPath, inbox);
+  }
   stage("merge");
-  mergeInboxBranches(sidecarPath, config, { forkFiles: true, push: true, remote: true });
+  mergeInboxBranches(sidecarPath, config, { forkFiles: true, push: true, remote: true, fetched: true });
   stage("settle-remote");
-  settleCheckouts(sidecarPath, config, inbox, siblings);
+  if (!settledMainTip || branchTip(sidecarPath, `refs/heads/${config.branch}`) !== settledMainTip) {
+    settleCheckouts(sidecarPath, config, inbox, siblings);
+  }
   return {};
 }
 function withPublicGit(repo, fn) {
-  assertRedactionFilterIntact(repo);
+  const drivers = neutralizedDriversAndAssertFilter(repo);
   const { name, email } = sidecarIdentity();
   const overrides = [
     ["core.hooksPath", os5.devNull],
@@ -5230,7 +5332,7 @@ function withPublicGit(repo, fn) {
     ["merge.default", "text"],
     ["push.pushOption", ""],
     ["push.followTags", "false"],
-    ...neutralizedDrivers(repo)
+    ...drivers
   ];
   const env = {
     GIT_AUTHOR_NAME: name,
@@ -5262,9 +5364,12 @@ function withPublicGit(repo, fn) {
     apply(saved);
   }
 }
-function neutralizedDrivers(repo) {
+function neutralizedDriversAndAssertFilter(repo) {
   const keys = git(repo, ["config", "--name-only", "--get-regexp", "^(merge|filter)\\..+\\.(driver|clean|smudge|process)$"], { check: false }).stdout.split(`
 `).filter(Boolean);
+  if (keys.includes(`filter.${REDACTION_FILTER_NAME}.process`)) {
+    throw new SidecarError(`filter.${REDACTION_FILTER_NAME}.process is configured; remove it — a review-gated peer publishes only through sidecar's own redaction filter`);
+  }
   return keys.flatMap((key) => {
     const [section, ...rest] = key.split(".");
     const driver = rest.slice(0, -1).join(".");
@@ -5304,7 +5409,7 @@ function publicTip(repo, branch) {
 function isPublic(repo, commit) {
   return Boolean(git(repo, ["for-each-ref", "--contains", commit, "--format=%(refname)", PUBLIC_REFS]).stdout.trim());
 }
-function publishReviewed(root, sidecarPath, config, inbox, siblings, stage, reviewFloor) {
+function publishReviewed(root, sidecarPath, config, inbox, siblings, stage, reviewFloor, settledMainTip) {
   stage("fetch");
   withPublicGit(sidecarPath, () => {
     fetchPublic(sidecarPath);
@@ -5320,7 +5425,9 @@ function publishReviewed(root, sidecarPath, config, inbox, siblings, stage, revi
   stage("merge-local");
   mergeInboxBranches(sidecarPath, config, { forkFiles: true, push: false, remote: false });
   stage("settle-remote");
-  settleCheckouts(sidecarPath, config, inbox, siblings);
+  if (!settledMainTip || branchTip(sidecarPath, `refs/heads/${config.branch}`) !== settledMainTip) {
+    settleCheckouts(sidecarPath, config, inbox, siblings);
+  }
   stage("review");
   const gate = withPublicGit(sidecarPath, () => gateUnpublished(root, sidecarPath, config, reviewFloor));
   if (!gate)
@@ -5481,7 +5588,7 @@ function mergeFetchedInboxes(sidecarPath, config, options) {
   if (!publicTip(sidecarPath, config.branch))
     return 0;
   const publicMain = publicRef(config.branch);
-  if (publishedInboxBranches(sidecarPath, config).every((ref) => isAncestor(sidecarPath, ref, publicMain))) {
+  if (!publishedInboxBranches(sidecarPath, config, publicMain).length) {
     console.log("no published inbox branches to merge");
     return 0;
   }
@@ -5494,7 +5601,7 @@ function mergeFetchedInboxes(sidecarPath, config, options) {
         fetchPublic(sidecarPath);
         git(worktree, ["reset", "--hard", publicMain]);
       }
-      const pending = publishedInboxBranches(worktree, config).filter((ref) => !isAncestor(worktree, ref, "HEAD"));
+      const pending = publishedInboxBranches(worktree, config, "HEAD");
       if (!pending.length) {
         console.log("no published inbox branches to merge");
         return 0;
@@ -5519,28 +5626,70 @@ function mergeFetchedInboxes(sidecarPath, config, options) {
     }
   });
 }
-function publishedInboxBranches(repo, config) {
+function publishedInboxBranches(repo, config, unmergedFrom) {
   const prefix = inboxPrefix(config);
-  return git(repo, ["for-each-ref", "--format=%(refname)", PUBLIC_REFS]).stdout.split(/\r?\n/).map((ref) => ref.trim()).filter((ref) => ref && matchesInboxPrefix(prefix, ref.slice(PUBLIC_REFS.length))).sort();
+  const args = unmergedFrom ? ["for-each-ref", "--no-merged", unmergedFrom, "--format=%(refname)", PUBLIC_REFS] : ["for-each-ref", "--format=%(refname)", PUBLIC_REFS];
+  return git(repo, args).stdout.split(/\r?\n/).map((ref) => ref.trim()).filter((ref) => ref && matchesInboxPrefix(prefix, ref.slice(PUBLIC_REFS.length))).sort();
 }
 function settleCheckouts(sidecarPath, config, inbox, siblings) {
-  refreshInboxFromMain(sidecarPath, config, inbox);
+  const mainRef = `refs/heads/${config.branch}`;
+  const inboxRef = `refs/heads/${inbox}`;
+  const prefix = inboxPrefix(config);
+  const tips = refTips(sidecarPath, [mainRef, inboxRef, `refs/heads/${prefix}`]);
+  const mainTip = tips.get(mainRef);
+  if (!mainTip)
+    return;
+  const inboxTip = tips.get(inboxRef);
+  if (inboxTip && inboxTip !== mainTip) {
+    refreshInboxFromMain(sidecarPath, config, inbox);
+  }
   let settled = 0;
   for (const sibling of siblings) {
+    if (sibling.branch && tips.get(`refs/heads/${sibling.branch}`) === mainTip)
+      continue;
     try {
-      if (isDirty(sibling))
+      if (isDirty(sibling.path))
         continue;
-      if (git(sibling, ["merge", "--ff-only", config.branch], { check: false }).status === 0)
+      if (git(sibling.path, ["merge", "--ff-only", config.branch], { check: false }).status === 0)
         settled += 1;
     } catch (error) {
       logSidecarEvent("settle-skip", {
-        sidecarPath: sibling,
+        sidecarPath: sibling.path,
         ...reviewRequired(config) ? {} : { message: error instanceof Error ? error.message : String(error) }
       });
     }
   }
   if (settled)
     logSidecarEvent("settle", { sidecarPath, siblings: settled });
+  return mainTip;
+}
+function parseWorktreeList(stdout) {
+  const entries = [];
+  let current;
+  const flush = () => {
+    if (current)
+      entries.push(current);
+    current = undefined;
+  };
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      flush();
+      continue;
+    }
+    if (line.startsWith("worktree ")) {
+      flush();
+      current = { path: line.slice("worktree ".length).trim(), prunable: false, locked: false };
+    } else if (current && line.startsWith("branch ")) {
+      current.branch = line.slice("branch ".length).trim().replace(/^refs\/heads\//, "");
+    } else if (current && (line === "prunable" || line.startsWith("prunable "))) {
+      current.prunable = true;
+    } else if (current && (line === "locked" || line.startsWith("locked "))) {
+      current.locked = true;
+    }
+  }
+  flush();
+  return entries;
 }
 function siblingCheckouts(sidecarPath, config) {
   const result = git(sidecarPath, ["worktree", "list", "--porcelain"], { check: false });
@@ -5548,19 +5697,44 @@ function siblingCheckouts(sidecarPath, config) {
     return [];
   const self = realpathOr(sidecarPath);
   const prefix = inboxPrefix(config);
+  const entries = parseWorktreeList(result.stdout);
+  let prunableCount = 0;
   const siblings = [];
-  let checkout = "";
-  for (const line of result.stdout.split(/\r?\n/)) {
-    if (line.startsWith("worktree ")) {
-      checkout = line.slice("worktree ".length).trim();
-    } else if (line.startsWith("branch ")) {
-      const branch = line.slice("branch ".length).trim().replace(/^refs\/heads\//, "");
-      if (checkout && realpathOr(checkout) !== self && matchesInboxPrefix(prefix, branch)) {
-        siblings.push(checkout);
-      }
+  for (const entry of entries) {
+    const missing = entry.prunable || !fs9.existsSync(entry.path);
+    if (missing) {
+      if (!entry.locked)
+        prunableCount += 1;
+      continue;
+    }
+    if (entry.branch && realpathOr(entry.path) !== self && matchesInboxPrefix(prefix, entry.branch)) {
+      siblings.push({ path: entry.path, branch: entry.branch });
     }
   }
+  if (prunableCount > 0) {
+    git(sidecarPath, ["worktree", "prune", "--expire", "now"], { check: false });
+    logSidecarEvent("worktree-prune", { sidecarPath, pruned: prunableCount });
+  }
   return siblings;
+}
+function refTips(repo, patterns) {
+  if (!patterns.length)
+    return new Map;
+  const result = git(repo, ["for-each-ref", "--format=%(refname) %(objectname)", ...patterns], { check: false });
+  if (result.status !== 0)
+    return new Map;
+  const tips = new Map;
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (!line)
+      continue;
+    const space = line.indexOf(" ");
+    if (space > 0)
+      tips.set(line.slice(0, space), line.slice(space + 1).trim());
+  }
+  return tips;
+}
+function branchTip(repo, ref) {
+  return refTips(repo, [ref]).get(ref);
 }
 function healthBranchFor(sidecarPath) {
   return healthBranch(slug(currentUser()), checkoutRandom(sidecarPath));
@@ -5640,11 +5814,17 @@ function readFleetHealth(sidecarPath) {
   return entries.sort((left, right) => rank[left.state] - rank[right.state] || left.record.machine.localeCompare(right.record.machine) || left.branch.localeCompare(right.branch));
 }
 function mergeInboxBranches(sidecarPath, config, options) {
-  ensureCommitIdentity(sidecarPath);
-  if (options.remote)
+  if (options.remote && !options.fetched)
     fetch(sidecarPath, false);
-  if (!hasPendingInboxWork(sidecarPath, config) && mainContainsRemote(sidecarPath, config)) {
-    if (options.push && !mainMatchesRemote(sidecarPath, config)) {
+  const localMainRef = `refs/heads/${config.branch}`;
+  const remoteMainRef = `refs/remotes/origin/${config.branch}`;
+  const mainRefs = refTips(sidecarPath, [localMainRef, remoteMainRef]);
+  const localMain = mainRefs.get(localMainRef);
+  const remoteMain = mainRefs.get(remoteMainRef);
+  const mainMatches = localMain !== undefined && localMain === remoteMain;
+  const mainHasRemote = !remoteMain || !localMain || mainMatches || isAncestor(sidecarPath, remoteMain, localMain);
+  if (!hasPendingInboxWork(sidecarPath, config, localMain) && mainHasRemote) {
+    if (options.push && !mainMatches) {
       const push = git(sidecarPath, ["push", "--no-follow-tags", "origin", `refs/heads/${config.branch}:refs/heads/${config.branch}`], {
         check: false
       });
@@ -5658,11 +5838,12 @@ function mergeInboxBranches(sidecarPath, config, options) {
       return 0;
     }
   }
+  ensureCommitIdentity(sidecarPath);
   if (!hasAnyCommit(sidecarPath)) {
     ensureClean(sidecarPath);
     return mergeInboxBranchesAt(sidecarPath, config, options);
   }
-  if (git(sidecarPath, ["branch", "--show-current"]).stdout.trim() === config.branch) {
+  if (currentBranch(sidecarPath) === config.branch) {
     ensureClean(sidecarPath);
     ensureInboxBranch(sidecarPath, config, expandInbox(config, sidecarPath));
   }
@@ -5686,19 +5867,43 @@ function withScratchWorktree(sidecarPath, config, start, fn) {
 function mainMatchesRemote(repo, config) {
   const localRef = `refs/heads/${config.branch}`;
   const remoteRef = `refs/remotes/origin/${config.branch}`;
-  const refs = new Map(git(repo, ["for-each-ref", "--format=%(refname) %(objectname)", localRef, remoteRef]).stdout.split(/\r?\n/).filter(Boolean).map((line) => line.split(" ", 2)));
+  const refs = refTips(repo, [localRef, remoteRef]);
   const local = refs.get(localRef);
   const remote = refs.get(remoteRef);
   return local !== undefined && local === remote;
 }
-function mainContainsRemote(repo, config) {
-  if (!remoteRefExists(repo, config.branch) || !branchExists(repo, config.branch))
-    return true;
-  return isAncestor(repo, `origin/${config.branch}`, `refs/heads/${config.branch}`);
+function unmergedPendingInboxBranches(repo, config, target) {
+  const prefix = inboxPrefix(config);
+  const unmerged = git(repo, ["for-each-ref", "--no-merged", target, "--format=%(refname)", "refs/heads/", "refs/remotes/origin/"], { check: false });
+  if (unmerged.status !== 0) {
+    return pendingInboxBranches(repo, config).filter((branch) => !isAncestor(repo, branch, target));
+  }
+  const refs = unmerged.stdout.split(/\r?\n/).map((ref) => ref.trim()).filter(Boolean);
+  const local = [];
+  const remoteCandidates = [];
+  for (const ref of refs) {
+    if (ref.startsWith("refs/heads/")) {
+      const branch = ref.slice("refs/heads/".length);
+      if (matchesInboxPrefix(prefix, branch))
+        local.push(branch);
+    } else if (ref.startsWith("refs/remotes/origin/")) {
+      const short = ref.slice("refs/remotes/".length);
+      const branch = remoteBranchName(short);
+      if (short !== "origin/HEAD" && matchesInboxPrefix(prefix, branch)) {
+        remoteCandidates.push({ short, branch });
+      }
+    }
+  }
+  if (!remoteCandidates.length)
+    return local.sort();
+  const localClaims = refTips(repo, remoteCandidates.map(({ branch }) => `refs/heads/${branch}`));
+  const remote = remoteCandidates.filter(({ branch }) => !localClaims.has(`refs/heads/${branch}`)).map(({ short }) => short);
+  return [...local, ...remote].sort();
 }
-function hasPendingInboxWork(repo, config) {
-  const main = `refs/heads/${config.branch}`;
-  return pendingInboxBranches(repo, config).some((branch) => !isAncestor(repo, branch, main));
+function hasPendingInboxWork(repo, config, localMain) {
+  if (!localMain)
+    return pendingInboxBranches(repo, config).length > 0;
+  return unmergedPendingInboxBranches(repo, config, localMain).length > 0;
 }
 function mergeInboxBranchesAt(sidecarPath, config, options) {
   const maxAttempts = 3;
@@ -5706,7 +5911,7 @@ function mergeInboxBranchesAt(sidecarPath, config, options) {
     if (attempt > 1)
       fetch(sidecarPath, false);
     ensureMainBranch(sidecarPath, config);
-    const inboxBranches = pendingInboxBranches(sidecarPath, config).filter((remoteBranch) => !isAncestor(sidecarPath, remoteBranch, "HEAD"));
+    const inboxBranches = unmergedPendingInboxBranches(sidecarPath, config, "HEAD");
     const mainOwedToRemote = options.push && !mainMatchesRemote(sidecarPath, config);
     if (!inboxBranches.length && !mainOwedToRemote && attempt === 1) {
       console.log("no inbox branches to merge");
@@ -5973,7 +6178,7 @@ function ensureMainBranch(repo, config) {
   git(repo, ["reset", "--hard", remoteBranch]);
 }
 function ensureInboxBranch(repo, config, inbox) {
-  const current = git(repo, ["branch", "--show-current"]).stdout.trim();
+  const current = currentBranch(repo);
   if (current === inbox)
     return;
   if (branchExists(repo, inbox)) {
@@ -6012,23 +6217,28 @@ function ensureSidecarCheckout(root, config) {
   }
   return requireSidecarCheckout(root, config);
 }
-function snapshot(repo, mainRoot, inbox, message = "sidecar snapshot", redactionMode = DEFAULT_REDACTION_MODE, policy) {
+function snapshot(repo, mainRoot, inbox, message = "sidecar snapshot", redactionMode = DEFAULT_REDACTION_MODE, policy, options) {
   if (fs9.existsSync(path9.join(gitDir(repo), "MERGE_HEAD"))) {
     throw new SidecarError("cannot snapshot an unfinished merge; resolve or abort it before syncing");
   }
-  const rewired = ensureRedactionFilter(repo, redactionMode, policy);
+  const rewired = options?.filterRewired ?? ensureRedactionFilter(repo, redactionMode, policy);
   const revisionPath = path9.join(gitDir(repo), "sidecar-redaction-revision");
   const revision = `${REDACTION_FILTER_REVISION}:${redactionMode}:${rulesFingerprint(policy?.rules)}`;
   let appliedRevision = "";
   try {
     appliedRevision = fs9.readFileSync(revisionPath, "utf8");
   } catch {}
+  if (!rewired && appliedRevision === revision && !git(repo, ["--no-optional-locks", "status", "--porcelain"]).stdout.trim()) {
+    console.log("no sidecar changes to snapshot");
+    return false;
+  }
   git(repo, ["add", "-A"]);
   if ((rewired || appliedRevision !== revision) && hasAnyCommit(repo)) {
     git(repo, ["add", "--renormalize", "."]);
   }
   if (git(repo, ["diff", "--cached", "--quiet"], { check: false }).status === 0) {
-    fs9.writeFileSync(revisionPath, revision, "utf8");
+    if (appliedRevision !== revision)
+      fs9.writeFileSync(revisionPath, revision, "utf8");
     console.log("no sidecar changes to snapshot");
     return false;
   }
@@ -6215,30 +6425,39 @@ function decodeUtf8Text(data) {
     return;
   }
 }
-function syncBranchBeforePush(repo, branch, config) {
-  fetch(repo, true, false);
-  if (!remoteRefExists(repo, branch))
-    return;
+function syncBranchBeforePush(repo, branch, config, options = {}) {
+  if (!options.fetched)
+    fetch(repo, true, false);
+  const localRef = `refs/heads/${branch}`;
+  const remoteRef = `refs/remotes/origin/${branch}`;
+  const refs = refTips(repo, [localRef, remoteRef]);
+  const local = refs.get(localRef);
+  const remote = refs.get(remoteRef);
+  if (!remote)
+    return false;
+  if (local && local === remote)
+    return true;
   const remoteBranch = `origin/${branch}`;
   if (isAncestor(repo, remoteBranch, "HEAD"))
-    return;
+    return false;
   if (isDirty(repo)) {
     throw new SidecarError(`${remoteBranch} has commits not in local ${branch}, and the sidecar checkout has uncommitted changes`, { reason: "dirty-checkout" });
   }
   if (isAncestor(repo, "HEAD", remoteBranch)) {
     git(repo, ["merge", "--ff-only", remoteBranch]);
-    return;
+    return true;
   }
   mergeInboxBranch(repo, { ...config, branch }, remoteBranch, { forkFiles: true });
+  return false;
 }
 function refreshInboxFromMain(repo, config, inbox) {
-  if (!branchExists(repo, inbox) || !branchExists(repo, config.branch))
-    return;
   if (isDirty(repo)) {
     logSidecarEvent("settle-deferred", { sidecarPath: repo });
     return;
   }
-  git(repo, ["switch", inbox]);
+  if (currentBranch(repo) !== inbox) {
+    git(repo, ["switch", inbox]);
+  }
   const result = git(repo, ["merge", "--ff-only", config.branch], { check: false });
   if (result.status === 0)
     return;
@@ -6429,9 +6648,9 @@ function lastWriteEvent(repo, ref, filePath) {
   const [metadataCommit = "", , ...metadataBody] = metadata.stdout.split(`
 `);
   if (metadataCommit && (!writeCommit || isAncestor(repo, writeCommit, metadataCommit))) {
-    const carried2 = recordedLwwEvent(metadataBody, prefix);
-    if (carried2 !== undefined)
-      return carried2;
+    const carried = recordedLwwEvent(metadataBody, prefix);
+    if (carried !== undefined)
+      return carried;
   }
   const carried = recordedLwwEvent(body, prefix);
   if (carried !== undefined)
@@ -7222,11 +7441,11 @@ function removeIgnoreLine(ignorePath, entry) {
   }
 }
 function hasZedInclusion(root, sidecarPath) {
-  const settingsPath2 = path10.join(root, ".zed", "settings.json");
-  if (!fs11.existsSync(settingsPath2))
+  const settingsPath = path10.join(root, ".zed", "settings.json");
+  if (!fs11.existsSync(settingsPath))
     return false;
   try {
-    const parsed = JSON.parse(fs11.readFileSync(settingsPath2, "utf8"));
+    const parsed = JSON.parse(fs11.readFileSync(settingsPath, "utf8"));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
       return false;
     const inclusions = parsed.file_scan_inclusions;
@@ -7240,11 +7459,11 @@ function zedInclusionGlob(sidecarPath) {
 }
 function ensureZedInclusion(root, sidecarPath) {
   const glob = zedInclusionGlob(sidecarPath);
-  const settingsPath2 = path10.join(root, ".zed", "settings.json");
+  const settingsPath = path10.join(root, ".zed", "settings.json");
   let settings = {};
-  if (fs11.existsSync(settingsPath2)) {
+  if (fs11.existsSync(settingsPath)) {
     try {
-      const parsed = JSON.parse(fs11.readFileSync(settingsPath2, "utf8"));
+      const parsed = JSON.parse(fs11.readFileSync(settingsPath, "utf8"));
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
         return false;
       settings = parsed;
@@ -7256,18 +7475,18 @@ function ensureZedInclusion(root, sidecarPath) {
   if (!inclusions.includes(glob)) {
     inclusions.push(glob);
     settings.file_scan_inclusions = inclusions;
-    fs11.mkdirSync(path10.dirname(settingsPath2), { recursive: true });
-    fs11.writeFileSync(settingsPath2, `${JSON.stringify(settings, null, 2)}
+    fs11.mkdirSync(path10.dirname(settingsPath), { recursive: true });
+    fs11.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}
 `, "utf8");
   }
   return true;
 }
 function removeZedInclusion(root, sidecarPath) {
-  const settingsPath2 = path10.join(root, ".zed", "settings.json");
-  if (!fs11.existsSync(settingsPath2))
+  const settingsPath = path10.join(root, ".zed", "settings.json");
+  if (!fs11.existsSync(settingsPath))
     return;
   try {
-    const settings = JSON.parse(fs11.readFileSync(settingsPath2, "utf8"));
+    const settings = JSON.parse(fs11.readFileSync(settingsPath, "utf8"));
     if (!settings || typeof settings !== "object" || Array.isArray(settings))
       return;
     const inclusions = settings.file_scan_inclusions;
@@ -7282,10 +7501,10 @@ function removeZedInclusion(root, sidecarPath) {
     } else {
       delete settings.file_scan_inclusions;
     }
-    fs11.writeFileSync(settingsPath2, `${JSON.stringify(settings, null, 2)}
+    fs11.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}
 `, "utf8");
   } catch {
-    console.error(`sidecar: warning: could not safely remove the Zed inclusion from ${settingsPath2}`);
+    console.error(`sidecar: warning: could not safely remove the Zed inclusion from ${settingsPath}`);
   }
 }
 function ignoreEntryForSidecarPath(root, sidecarPath) {
@@ -7593,7 +7812,7 @@ function printPeerStatus({ root, config, configPath }) {
     return;
   }
   const branch = git(sidecarPath, ["branch", "--show-current"]).stdout.trim();
-  const dirty = Boolean(git(sidecarPath, ["status", "--porcelain"]).stdout.trim());
+  const dirty = Boolean(git(sidecarPath, ["--no-optional-locks", "status", "--porcelain"]).stdout.trim());
   statusLine("checkout", "present");
   if (!branch)
     statusLine("branch", "(detached)", "attn");
@@ -7662,7 +7881,7 @@ function statusPayload({ root, name, config, configPath }) {
     checkout: checkoutPresent ? "present" : "missing",
     globalInstall: shouldUseGlobalRegistry() || Boolean(findGlobalSidecarExecutable()),
     currentBranch: branch || undefined,
-    dirty: checkoutPresent ? Boolean(git(sidecarPath, ["status", "--porcelain"]).stdout.trim()) : undefined,
+    dirty: checkoutPresent ? Boolean(git(sidecarPath, ["--no-optional-locks", "status", "--porcelain"]).stdout.trim()) : undefined,
     familyLinked: checkoutPresent ? !checkoutIsUnlinkedFromFamily(root, config, sidecarPath) : undefined,
     daemon: daemonHealth().text,
     lastSyncAt: readInstances().find((instance) => instance.configPath === configPath)?.lastSyncAt,
@@ -7908,7 +8127,7 @@ var init_cmd_status = __esm(() => {
 });
 
 // ../../node_modules/.bun/ignore@7.0.8/node_modules/ignore/index.js
-var require_ignore = __commonJS((exports, module) => {
+var require_ignore = __commonJS(function(exports, module) {
   function makeArray(subject) {
     return Array.isArray(subject) ? subject : [subject];
   }
@@ -8292,20 +8511,20 @@ var require_ignore = __commonJS((exports, module) => {
     const index = body.indexOf(SLASH);
     return index < 0 || index === body.length - 1;
   };
-  var basenameOf = (path12) => {
-    const end = path12.length - 1;
-    const index = path12.lastIndexOf(SLASH, path12[end] === SLASH ? end - 1 : end);
-    return index < 0 ? path12 : path12.slice(index + 1);
+  var basenameOf = (path) => {
+    const end = path.length - 1;
+    const index = path.lastIndexOf(SLASH, path[end] === SLASH ? end - 1 : end);
+    return index < 0 ? path : path.slice(index + 1);
   };
-  var parentOf = (path12) => {
-    if (path12.charCodeAt(0) === SLASH_CODE || path12.indexOf(DOUBLE_SLASH) >= 0) {
-      const slices = path12.split(SLASH).filter(Boolean);
+  var parentOf = (path) => {
+    if (path.charCodeAt(0) === SLASH_CODE || path.indexOf(DOUBLE_SLASH) >= 0) {
+      const slices = path.split(SLASH).filter(Boolean);
       slices.pop();
       return slices.length ? slices.join(SLASH) + SLASH : EMPTY;
     }
-    const end = path12.length - 1;
-    const cut = path12.lastIndexOf(SLASH, path12.charCodeAt(end) === SLASH_CODE ? end - 1 : end);
-    return cut < 0 ? EMPTY : path12.slice(0, cut + 1);
+    const end = path.length - 1;
+    const cut = path.lastIndexOf(SLASH, path.charCodeAt(end) === SLASH_CODE ? end - 1 : end);
+    return cut < 0 ? EMPTY : path.slice(0, cut + 1);
   };
   var isString = (subject) => typeof subject === "string";
   var checkPattern = (pattern) => pattern && isString(pattern) && !REGEX_TEST_BLANK_LINE.test(pattern) && !REGEX_INVALID_TRAILING_BACKSLASH.test(pattern) && pattern.indexOf("#") !== 0;
@@ -8390,19 +8609,19 @@ var require_ignore = __commonJS((exports, module) => {
       makeArray(isString(pattern) ? splitPattern(pattern) : pattern).forEach(this._add, this);
       return this._added;
     }
-    test(path12, checkUnignored, mode) {
+    test(path, checkUnignored, mode) {
       let ignored = false;
       let unignored = false;
       let matchedRule;
       const rules = this._rules;
       const { length } = rules;
       const shortcut = this._basenameCount * 2 >= length;
-      const basename = shortcut ? basenameOf(path12) : path12;
+      const basename = shortcut ? basenameOf(path) : path;
       for (let index = 0;index < length; index++) {
         const rule = rules[index];
         const { negative } = rule;
         const skip = unignored === negative && ignored !== unignored || negative && !ignored && !unignored && !checkUnignored;
-        if (!skip && rule[mode].test(shortcut && rule._basenameOnly ? basename : path12)) {
+        if (!skip && rule[mode].test(shortcut && rule._basenameOnly ? basename : path)) {
           ignored = !negative;
           unignored = negative;
           matchedRule = negative ? UNDEFINED : rule;
@@ -8421,38 +8640,38 @@ var require_ignore = __commonJS((exports, module) => {
   var throwError = (message, Ctor) => {
     throw new Ctor(message);
   };
-  var checkPath = (path12, originalPath, doThrow) => {
-    if (!isString(path12)) {
+  var checkPath = (path, originalPath, doThrow) => {
+    if (!isString(path)) {
       return doThrow(`path must be a string, but got \`${originalPath}\``, TypeError);
     }
-    if (!path12) {
+    if (!path) {
       return doThrow(`path must not be empty`, TypeError);
     }
-    if (checkPath.isNotRelative(path12)) {
+    if (checkPath.isNotRelative(path)) {
       const r = "`path.relative()`d";
       return doThrow(`path should be a ${r} string, but got "${originalPath}"`, RangeError);
     }
     return true;
   };
-  var isNotRelative = (path12) => {
-    const first = path12.charCodeAt(0);
+  var isNotRelative = (path) => {
+    const first = path.charCodeAt(0);
     if (first === SLASH_CODE) {
       return true;
     }
     if (first !== DOT_CODE) {
       return false;
     }
-    if (path12.length === 1) {
+    if (path.length === 1) {
       return true;
     }
-    const second = path12.charCodeAt(1);
+    const second = path.charCodeAt(1);
     if (second === SLASH_CODE) {
       return true;
     }
     if (second !== DOT_CODE) {
       return false;
     }
-    return path12.length === 2 || path12.charCodeAt(2) === SLASH_CODE;
+    return path.length === 2 || path.charCodeAt(2) === SLASH_CODE;
   };
   checkPath.isNotRelative = isNotRelative;
   checkPath.convert = (p) => p;
@@ -8482,51 +8701,51 @@ var require_ignore = __commonJS((exports, module) => {
       return this.add(pattern);
     }
     _test(originalPath, cache, checkUnignored) {
-      const path12 = originalPath && checkPath.convert(originalPath);
-      checkPath(path12, originalPath, this._strictPathCheck ? throwError : RETURN_FALSE);
-      return this._t(path12, cache, checkUnignored);
+      const path = originalPath && checkPath.convert(originalPath);
+      checkPath(path, originalPath, this._strictPathCheck ? throwError : RETURN_FALSE);
+      return this._t(path, cache, checkUnignored);
     }
-    checkIgnore(path12) {
-      if (path12.charCodeAt(path12.length - 1) !== SLASH_CODE) {
-        return this.test(path12);
+    checkIgnore(path) {
+      if (path.charCodeAt(path.length - 1) !== SLASH_CODE) {
+        return this.test(path);
       }
-      const parentPath = parentOf(path12);
+      const parentPath = parentOf(path);
       if (parentPath) {
         const parent = this._t(parentPath, this._testCache, true);
         if (parent.ignored) {
           return parent;
         }
       }
-      return this._rules.test(path12, false, MODE_CHECK_IGNORE);
+      return this._rules.test(path, false, MODE_CHECK_IGNORE);
     }
-    _t(path12, cache, checkUnignored) {
-      if (path12 in cache) {
-        return cache[path12];
+    _t(path, cache, checkUnignored) {
+      if (path in cache) {
+        return cache[path];
       }
-      const parentPath = parentOf(path12);
+      const parentPath = parentOf(path);
       const parent = parentPath ? this._t(parentPath, cache, checkUnignored) : UNDEFINED;
-      return cache[path12] = parent && parent.ignored ? parent : this._rules.test(path12, checkUnignored, MODE_IGNORE);
+      return cache[path] = parent && parent.ignored ? parent : this._rules.test(path, checkUnignored, MODE_IGNORE);
     }
-    ignores(path12) {
-      return this._test(path12, this._ignoreCache, false).ignored;
+    ignores(path) {
+      return this._test(path, this._ignoreCache, false).ignored;
     }
     createFilter() {
-      return (path12) => !this.ignores(path12);
+      return (path) => !this.ignores(path);
     }
     filter(paths) {
       return makeArray(paths).filter(this.createFilter());
     }
-    test(path12) {
-      return this._test(path12, this._testCache, true);
+    test(path) {
+      return this._test(path, this._testCache, true);
     }
   }
   var factory = (options) => new Ignore(options);
-  var isPathValid = (path12) => checkPath(path12 && checkPath.convert(path12), path12, RETURN_FALSE);
+  var isPathValid = (path) => checkPath(path && checkPath.convert(path), path, RETURN_FALSE);
   var setupWindows = () => {
     const makePosix = (str) => /^\\\\\?\\/.test(str) || /["<>|\u0000-\u001F]+/u.test(str) ? str : str.replace(/\\/g, "/");
     checkPath.convert = makePosix;
     const REGEX_TEST_WINDOWS_PATH_ABSOLUTE = /^[a-z]:\//i;
-    checkPath.isNotRelative = (path12) => REGEX_TEST_WINDOWS_PATH_ABSOLUTE.test(path12) || isNotRelative(path12);
+    checkPath.isNotRelative = (path) => REGEX_TEST_WINDOWS_PATH_ABSOLUTE.test(path) || isNotRelative(path);
   };
   if (typeof process !== "undefined" && process.platform === "win32") {
     setupWindows();
@@ -8538,22 +8757,47 @@ var require_ignore = __commonJS((exports, module) => {
 });
 
 // src/daemon.ts
-var exports_daemon = {};
-__export(exports_daemon, {
-  watchIgnoreMatcher: () => watchIgnoreMatcher,
-  selectWatchTargets: () => selectWatchTargets,
-  scheduleFor: () => scheduleFor,
-  runDaemonLoop: () => runDaemonLoop,
-  reviewDueAt: () => reviewDueAt,
-  refreshWatchers: () => refreshWatchers,
-  compileGitignoreMatcher: () => compileGitignoreMatcher,
-  checkAndInstallUpdate: () => checkAndInstallUpdate,
-  WATCH_LIMIT: () => WATCH_LIMIT
-});
 import fs14 from "node:fs";
 import path12 from "node:path";
 import { spawn as spawn3 } from "node:child_process";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
+function nextCycleIntervalSeconds(baseIntervalSeconds, idleCycles) {
+  const maxInterval = Math.max(baseIntervalSeconds, MAX_IDLE_INTERVAL_SECONDS);
+  if (idleCycles <= 0)
+    return baseIntervalSeconds;
+  return Math.min(baseIntervalSeconds * 2 ** Math.min(idleCycles, MAX_IDLE_BACKOFF_STEPS), maxInterval);
+}
+function isCycleDue(lastSyncAt, now, baseIntervalSeconds, daemonIntervalSeconds, idleCycles) {
+  if (lastSyncAt === undefined)
+    return true;
+  const effectiveSeconds = nextCycleIntervalSeconds(baseIntervalSeconds, idleCycles);
+  const waitMs = idleCycles === 0 && baseIntervalSeconds > daemonIntervalSeconds ? (baseIntervalSeconds - daemonIntervalSeconds) * 1000 : Math.max(0, effectiveSeconds * 1000 - CYCLE_DRIFT_TOLERANCE_MS);
+  return now - lastSyncAt >= waitMs;
+}
+function storeGroupKey(configPath, sidecarPath) {
+  const commonDir = sidecarPath ? sidecarCommonGitDir(sidecarPath) : undefined;
+  return commonDir ? `store:${commonDir}` : `peer:${configPath}`;
+}
+function groupInstancesByStore(instances) {
+  const grouped = new Map;
+  for (const instance of instances) {
+    const key = storeGroupKey(instance.configPath, instance.sidecarPath);
+    const list = grouped.get(key);
+    if (list)
+      list.push(instance);
+    else
+      grouped.set(key, [instance]);
+  }
+  const groups = [];
+  for (const [key, members] of grouped) {
+    const primaryIndex = members.findIndex((member) => isPrimaryGitCheckout(member.sidecarPath));
+    const repIndex = primaryIndex >= 0 ? primaryIndex : 0;
+    const representative = members[repIndex];
+    const siblings = members.filter((_, index) => index !== repIndex);
+    groups.push({ key, representative, siblings });
+  }
+  return groups;
+}
 function outputIsPrivate(key) {
   try {
     return reviewRequired(readConfig(key, { loadRules: false }));
@@ -8582,12 +8826,14 @@ function scheduleFor(configPath, defaults) {
     return { debounceSeconds: defaults.debounceSeconds, intervalSeconds: defaults.intervalSeconds };
   }
 }
-async function runDaemonLoop(options) {
-  const state = {
+function createDaemonState(options) {
+  return {
     options,
     syncing: new Set,
     syncingFamilies: new Set,
     lastRemoteSyncAt: new Map,
+    storeLastRemoteSyncAt: new Map,
+    storeIdleCycles: new Map,
     remoteTimers: new Map,
     pendingTimers: new Map,
     trailingPending: new Set,
@@ -8601,6 +8847,9 @@ async function runDaemonLoop(options) {
     refreshPending: false,
     staleNotified: false
   };
+}
+async function runDaemonLoop(options) {
+  const state = createDaemonState(options);
   console.log(`sidecar daemon polling every ${options.intervalSeconds}s`);
   logSidecarEvent("daemon-start", {
     intervalSeconds: options.intervalSeconds,
@@ -8662,24 +8911,36 @@ function maybeAdoptNewerInstall(state, bootVersion) {
   });
   child.unref();
 }
-async function runCycle(state) {
+async function runCycle(state, deps = {}) {
   const settings = readSettings();
   if (!settings.daemonEnabled) {
     logSidecarEvent("daemon-skip", { reason: "daemon-disabled" });
     return;
   }
+  const doSync = deps.sync ?? syncInstance;
+  const checkDirty = deps.isDirty ?? checkoutIsDirty;
+  const fingerprint = deps.refsFingerprint ?? repoRefsFingerprint;
+  const doPruneWorktrees = deps.pruneWorktrees ?? pruneCheckoutWorktrees;
   state.cycleCount += 1;
   let synced = 0;
   let failed = 0;
   let skipped = 0;
+  const live = [];
+  const prunedRemotes = new Set;
   for (const instance of readInstances()) {
     const key = instance.configPath;
+    if (!fs14.existsSync(instance.root)) {
+      pruneInstance(state, key, "directory-missing");
+      prunedRemotes.add(instance.remote);
+      skipped += 1;
+      continue;
+    }
     if (!fs14.existsSync(instance.configPath)) {
       const misses = (state.misses.get(key) ?? 0) + 1;
       state.misses.set(key, misses);
       if (misses >= PRUNE_AFTER_MISSES) {
-        pruneInstance(key);
-        state.misses.delete(key);
+        pruneInstance(state, key, "config-missing");
+        prunedRemotes.add(instance.remote);
       } else {
         logSidecarEvent("daemon-skip", { ...peerFields(key), reason: "config-missing", misses });
       }
@@ -8687,33 +8948,112 @@ async function runCycle(state) {
       continue;
     }
     state.misses.delete(key);
-    if (state.cycleCount < (state.skipUntilCycle.get(key) ?? 0)) {
+    live.push(instance);
+  }
+  const groups = groupInstancesByStore(live);
+  if (prunedRemotes.size > 0) {
+    for (const group of groups) {
+      if (!prunedRemotes.has(group.representative.remote))
+        continue;
+      if (!hasGitMetadata(group.representative.sidecarPath))
+        continue;
+      await doPruneWorktrees(group.representative.sidecarPath);
+    }
+  }
+  for (const group of groups) {
+    const rep = group.representative;
+    const repKey = rep.configPath;
+    if (state.cycleCount < (state.skipUntilCycle.get(repKey) ?? 0)) {
+      skipped += 1 + group.siblings.length;
+      continue;
+    }
+    let hadLocalActivity = false;
+    for (const sibling of group.siblings) {
+      const sibKey = sibling.configPath;
+      if (state.syncing.has(sibKey) || state.cycleCount < (state.skipUntilCycle.get(sibKey) ?? 0)) {
+        skipped += 1;
+        continue;
+      }
+      if (!await checkDirty(sibKey, sibling.sidecarPath)) {
+        skipped += 1;
+        continue;
+      }
+      hadLocalActivity = true;
+      if (await doSync(state, sibKey, "cycle", { localOnly: true, skipRemoteArm: true })) {
+        synced += 1;
+      } else {
+        failed += 1;
+      }
+    }
+    const baseIntervalSeconds = scheduleFor(repKey, state.options).intervalSeconds;
+    const lastSyncAt = state.storeLastRemoteSyncAt.get(group.key) ?? state.lastRemoteSyncAt.get(repKey);
+    const idleCycles = hadLocalActivity ? 0 : state.storeIdleCycles.get(group.key) ?? 0;
+    if (!state.options.once && !hadLocalActivity && !isCycleDue(lastSyncAt, Date.now(), baseIntervalSeconds, state.options.intervalSeconds, idleCycles)) {
       skipped += 1;
       continue;
     }
-    const last = state.lastRemoteSyncAt.get(key);
-    const slackMs = (scheduleFor(key, state.options).intervalSeconds - state.options.intervalSeconds) * 1000;
-    if (last !== undefined && slackMs > 0 && Date.now() - last < slackMs) {
-      skipped += 1;
-      continue;
-    }
-    if (await syncInstance(state, key, "cycle")) {
+    const before = await fingerprint(rep.sidecarPath);
+    const ok = await doSync(state, repKey, "cycle");
+    state.storeLastRemoteSyncAt.set(group.key, Date.now());
+    if (ok) {
       synced += 1;
+      const after = await fingerprint(rep.sidecarPath);
+      if (hadLocalActivity || before === undefined || after === undefined || before !== after) {
+        state.storeIdleCycles.set(group.key, 0);
+      } else {
+        const nextIdle = Math.min((state.storeIdleCycles.get(group.key) ?? 0) + 1, MAX_IDLE_BACKOFF_STEPS);
+        state.storeIdleCycles.set(group.key, nextIdle);
+      }
     } else {
       failed += 1;
     }
   }
   logSidecarEvent("daemon-cycle", { synced, failed, skipped });
 }
-function pruneInstance(key) {
+function pruneInstance(state, key, reason) {
   unregisterInstance(key);
-  logSidecarEvent("daemon-prune", { ...peerFields(key), reason: "config-missing" });
+  state.misses.delete(key);
+  state.failures.delete(key);
+  state.skipUntilCycle.delete(key);
+  state.lastRemoteSyncAt.delete(key);
+  state.trailingPending.delete(key);
+  clearTimeout(state.remoteTimers.get(key)?.timer);
+  state.remoteTimers.delete(key);
+  clearTimeout(state.pendingTimers.get(key));
+  state.pendingTimers.delete(key);
+  const watcher = state.watchers.get(key);
+  if (watcher) {
+    state.watchers.delete(key);
+    watcher.close().catch(() => {
+      return;
+    });
+  }
+  logSidecarEvent("daemon-prune", { ...peerFields(key), reason });
+}
+async function pruneCheckoutWorktrees(sidecarPath) {
+  await runChild("git", ["-C", sidecarPath, "worktree", "prune", "--expire", "now"], { timeoutMs: 30000 });
+}
+async function repoRefsFingerprint(sidecarPath) {
+  if (!hasGitMetadata(sidecarPath))
+    return;
+  const result = await runChild("git", ["-C", sidecarPath, "--no-optional-locks", "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/remotes/origin/"], { timeoutMs: 30000 });
+  if (result.status !== 0)
+    return;
+  return result.stdout;
 }
 async function syncInstance(state, key, trigger, options = {}) {
   if (state.syncing.has(key))
     return false;
   const root = peerRoot(key);
+  if (!fs14.existsSync(root)) {
+    pruneInstance(state, key, "directory-missing");
+    return false;
+  }
+  if (!fs14.existsSync(key))
+    return false;
   const peer = peerName(key);
+  const instanceSidecarPath = readInstances().find((instance) => instance.configPath === key)?.sidecarPath;
+  const storeKey = storeGroupKey(key, instanceSidecarPath);
   const family = `${realpathOr2(familyPrimaryRoot(root) ?? root)}\x00${peer}`;
   if (state.syncingFamilies.has(family)) {
     logSidecarEvent("daemon-defer", { ...peerFields(key), trigger, reason: "family-busy" });
@@ -8726,8 +9066,12 @@ async function syncInstance(state, key, trigger, options = {}) {
   }
   state.syncing.add(key);
   state.syncingFamilies.add(family);
+  if (trigger !== "cycle")
+    state.storeIdleCycles.set(storeKey, 0);
   if (!options.localOnly) {
-    state.lastRemoteSyncAt.set(key, Date.now());
+    const now = Date.now();
+    state.lastRemoteSyncAt.set(key, now);
+    state.storeLastRemoteSyncAt.set(storeKey, now);
     clearTimeout(state.remoteTimers.get(key)?.timer);
     state.remoteTimers.delete(key);
   }
@@ -8763,8 +9107,11 @@ async function syncInstance(state, key, trigger, options = {}) {
         state.failures.set(key, failures);
         state.skipUntilCycle.set(key, state.cycleCount + Math.min(2 ** (failures - 1), MAX_BACKOFF_CYCLES));
       }
-      if (!options.localOnly)
-        state.lastRemoteSyncAt.set(key, Date.now());
+      if (!options.localOnly) {
+        const now = Date.now();
+        state.lastRemoteSyncAt.set(key, now);
+        state.storeLastRemoteSyncAt.set(storeKey, now);
+      }
       logSidecarEvent("failure", {
         command: "daemon",
         ...peerFields(key),
@@ -8776,7 +9123,7 @@ async function syncInstance(state, key, trigger, options = {}) {
   } finally {
     state.syncing.delete(key);
     state.syncingFamilies.delete(family);
-    if (options.localOnly)
+    if (options.localOnly && !options.skipRemoteArm)
       armRemoteSync(state, key);
   }
   if (succeeded) {
@@ -8807,11 +9154,11 @@ async function syncIfDirty(state, key, trigger) {
     return;
   syncInstance(state, key, trigger, { localOnly: !remoteIsDue(state, key) });
 }
-async function checkoutIsDirty(key) {
-  const sidecarPath = readInstances().find((instance) => instance.configPath === key)?.sidecarPath;
+async function checkoutIsDirty(key, knownSidecarPath) {
+  const sidecarPath = knownSidecarPath ?? readInstances().find((instance) => instance.configPath === key)?.sidecarPath;
   if (!sidecarPath || !fs14.existsSync(sidecarPath))
     return false;
-  const result = await runChild("git", ["-C", sidecarPath, "status", "--porcelain"], { timeoutMs: 30000 });
+  const result = await runChild("git", ["-C", sidecarPath, "--no-optional-locks", "status", "--porcelain"], { timeoutMs: 30000 });
   if (result.status !== 0)
     return true;
   return Boolean(result.stdout.trim());
@@ -8964,7 +9311,7 @@ function armReviewDue(state, key, when) {
 function comingBack(state, key) {
   return state.syncing.has(key) || state.remoteTimers.has(key) || state.cycleCount < (state.skipUntilCycle.get(key) ?? 0);
 }
-function reviewDueAt(due, when, now, debounceMs, comingBack2) {
+function reviewDueAt(due, when, now, debounceMs, comingBack) {
   if (due === undefined)
     return;
   if (due > now)
@@ -8973,7 +9320,7 @@ function reviewDueAt(due, when, now, debounceMs, comingBack2) {
     return now;
   if (when === "after-sync")
     return now + Math.max(SETTLE_WINDOW_MS, debounceMs);
-  return comingBack2 ? undefined : now;
+  return comingBack ? undefined : now;
 }
 function remoteIsDue(state, key) {
   const last = state.lastRemoteSyncAt.get(key) ?? 0;
@@ -9220,9 +9567,9 @@ function runChild(command, args, options) {
       clearTimeout(timer);
       resolve({ status: 1, output: output || String(error), stdout, timedOut });
     });
-    child.on("close", (code2) => {
+    child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ status: code2 ?? 1, output, stdout, timedOut });
+      resolve({ status: code ?? 1, output, stdout, timedOut });
     });
   });
 }
@@ -9247,12 +9594,13 @@ function isInsidePath2(child, parent) {
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
-var import_ignore, SKIP_LOCAL_EXEC_ENV2 = "SIDECAR_SKIP_LOCAL_EXEC", GLOBAL_EXEC_ENV2 = "SIDECAR_GLOBAL_EXEC", SKIP_UPDATE_ENV = "SIDECAR_SKIP_UPDATE", WATCH_LIMIT = 100, SYNC_TIMEOUT_MS, UPDATE_CHECK_INTERVAL_MS, PRUNE_AFTER_MISSES = 3, SETTLE_WINDOW_MS = 5000, MAX_BACKOFF_CYCLES = 6, chokidarModule;
+var import_ignore, SKIP_LOCAL_EXEC_ENV2 = "SIDECAR_SKIP_LOCAL_EXEC", GLOBAL_EXEC_ENV2 = "SIDECAR_GLOBAL_EXEC", SKIP_UPDATE_ENV = "SIDECAR_SKIP_UPDATE", WATCH_LIMIT = 100, SYNC_TIMEOUT_MS, UPDATE_CHECK_INTERVAL_MS, PRUNE_AFTER_MISSES = 3, SETTLE_WINDOW_MS = 5000, MAX_BACKOFF_CYCLES = 6, MAX_IDLE_INTERVAL_SECONDS, MAX_IDLE_BACKOFF_STEPS = 8, CYCLE_DRIFT_TOLERANCE_MS = 5000, chokidarModule;
 var init_daemon = __esm(() => {
   init_cli();
   import_ignore = __toESM(require_ignore(), 1);
   SYNC_TIMEOUT_MS = 10 * 60 * 1000;
   UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  MAX_IDLE_INTERVAL_SECONDS = 60 * 60;
 });
 
 // src/cmd-daemon.ts
@@ -9374,8 +9722,8 @@ async function cmdDaemonRun(args) {
   if (!Number.isFinite(debounceSeconds) || debounceSeconds < 0) {
     throw new SidecarError("--debounce must be >= 0");
   }
-  const { runDaemonLoop: runDaemonLoop2 } = await Promise.resolve().then(() => (init_daemon(), exports_daemon));
-  return runDaemonLoop2({
+  await Promise.resolve().then(() => init_daemon());
+  return runDaemonLoop({
     once: parsed.flags.has("--once"),
     intervalSeconds,
     debounceSeconds
@@ -9388,8 +9736,8 @@ async function cmdUpdate(args) {
     throw new SidecarError("update must run from a globally installed sidecar; update local installs with your package manager");
   }
   console.log(`checking npm for ${PACKAGE_NAME} updates...`);
-  const { checkAndInstallUpdate: checkAndInstallUpdate2 } = await Promise.resolve().then(() => (init_daemon(), exports_daemon));
-  const result = await checkAndInstallUpdate2();
+  await Promise.resolve().then(() => init_daemon());
+  const result = await checkAndInstallUpdate();
   logSidecarEvent("manual-update", { ...result });
   if (result.status === "current") {
     console.log(`sidecar v${result.current} is up to date`);

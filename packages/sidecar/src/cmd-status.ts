@@ -78,7 +78,7 @@ function printPeerStatus({ root, config, configPath }: Peer): void {
   }
 
   const branch = git(sidecarPath, ["branch", "--show-current"]).stdout.trim();
-  const dirty = Boolean(git(sidecarPath, ["status", "--porcelain"]).stdout.trim());
+  const dirty = Boolean(git(sidecarPath, ["--no-optional-locks", "status", "--porcelain"]).stdout.trim());
   statusLine("checkout", "present");
   // Sidecar keeps the checkout on its inbox branch; anywhere else is either a
   // sync mid-flight or a hand-made switch, and the next sync moves it back.
@@ -149,7 +149,7 @@ function statusPayload({ root, name, config, configPath }: Peer): Record<string,
     checkout: checkoutPresent ? "present" : "missing",
     globalInstall: shouldUseGlobalRegistry() || Boolean(findGlobalSidecarExecutable()),
     currentBranch: branch || undefined,
-    dirty: checkoutPresent ? Boolean(git(sidecarPath, ["status", "--porcelain"]).stdout.trim()) : undefined,
+    dirty: checkoutPresent ? Boolean(git(sidecarPath, ["--no-optional-locks", "status", "--porcelain"]).stdout.trim()) : undefined,
     familyLinked: checkoutPresent ? !checkoutIsUnlinkedFromFamily(root, config, sidecarPath) : undefined,
     daemon: daemonHealth().text,
     lastSyncAt: readInstances().find((instance) => instance.configPath === configPath)?.lastSyncAt,
