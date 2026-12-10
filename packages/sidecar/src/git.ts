@@ -363,6 +363,9 @@ function gitMainWorktree(root: string): string | undefined {
   }
   const result = git(root, ["worktree", "list", "--porcelain"], { check: false });
   if (result.status !== 0) return undefined;
-  const entry = result.stdout.split(/\r?\n/).find((line) => line.startsWith("worktree "));
+  const firstStanza = result.stdout.trim().split(/\r?\n\r?\n/, 1)[0] ?? "";
+  const lines = firstStanza.split(/\r?\n/);
+  if (lines.some((line) => line.trim() === "bare")) return undefined;
+  const entry = lines.find((line) => line.startsWith("worktree "));
   return entry?.slice("worktree ".length).trim() || undefined;
 }

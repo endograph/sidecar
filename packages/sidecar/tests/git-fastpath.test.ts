@@ -99,8 +99,7 @@ describe("pure-FS git metadata helpers", () => {
     git(container, ["init", "--bare", bareGit]);
     git(base, ["--git-dir", bareGit, "worktree", "add", "--orphan", "-b", "main", wt]);
 
-    // Bare container is not a working tree, so familyPrimaryRoot falls back to
-    // git worktree list (which names the bare git dir, not the parent container).
-    expect(familyPrimaryRoot(wt)).not.toBe(container);
+    // Bare container is not a working tree, so there is no main worktree.
+    expect(familyPrimaryRoot(wt)).toBeUndefined();
   });
 });
