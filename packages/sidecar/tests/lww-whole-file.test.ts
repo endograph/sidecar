@@ -57,6 +57,7 @@ beforeEach(() => {
   });
   vi.mocked(git).mockImplementation((_repo, args) => {
     let stdout = "";
+    if (args[0] === "for-each-ref") stdout = "refs/heads/inbox ours\nrefs/remotes/origin/inbox theirs\n";
     if (args[0] === "merge-base") stdout = "base";
     if (args[0] === "log") {
       if (args.includes("--name-only")) stdout = [...writes.get(args.at(-1)!.slice("base..".length))!].join("\0");

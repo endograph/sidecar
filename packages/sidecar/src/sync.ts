@@ -10,7 +10,9 @@ import path from "node:path";
 import { paint } from "./color.js";
 import { SidecarError, currentMachine, currentUser, nowIso, realpathOr, slug, utcTimestamp } from "./util.js";
 import {
+  DIRTY_STATUS_ARGS,
   branchExists,
+  currentBranch,
   emptyTree,
   ensureClean,
   ensureCommitIdentity,
@@ -133,12 +135,12 @@ export function syncProject(
   bindReviewPolicy(sidecarPath, config);
   const inbox = expandInbox(config, sidecarPath);
   ensureCommitIdentity(sidecarPath);
-  ensureRedactionFilter(sidecarPath, config.redaction, config);
+  const filterRewired = ensureRedactionFilter(sidecarPath, config.redaction, config);
   ensureInboxBranch(sidecarPath, config, inbox);
 
   stage("snapshot");
   if (options.snapshot) {
-    snapshot(sidecarPath, root, inbox, options.message, config.redaction, config);
+    snapshot(sidecarPath, root, inbox, options.message, config.redaction, config, { filterRewired });
   }
 
   // The local phase exists to bring sibling working copies current early, before
@@ -147,25 +149,32 @@ export function syncProject(
   // so a lone checkout — every standalone repo, and most others — skips it and
   // pays only the ref lookup. A local-only sync always runs it: there is no
   // second phase behind it to do the work.
+  let settledMainTip: string | undefined;
   const siblings = siblingCheckouts(sidecarPath, config);
   if (siblings.length || !options.remote) {
     stage("merge-local");
     mergeInboxBranches(sidecarPath, config, { forkFiles: true, push: false, remote: false });
     stage("settle");
-    settleCheckouts(sidecarPath, config, inbox, siblings);
+    settledMainTip = settleCheckouts(sidecarPath, config, inbox, siblings);
   }
   if (!options.remote) return {};
   if (reviewRequired(config)) {
-    return publishReviewed(root, sidecarPath, config, inbox, siblings, stage, options.reviewFloor ?? false);
+    return publishReviewed(root, sidecarPath, config, inbox, siblings, stage, options.reviewFloor ?? false, settledMainTip);
   }
 
+  stage("fetch");
+  fetch(sidecarPath, true);
   stage("push-inbox");
-  syncBranchBeforePush(sidecarPath, inbox, config);
-  pushBranch(sidecarPath, inbox);
+  const inboxUpToDate = syncBranchBeforePush(sidecarPath, inbox, config, { fetched: true });
+  if (!inboxUpToDate) {
+    pushBranch(sidecarPath, inbox);
+  }
   stage("merge");
-  mergeInboxBranches(sidecarPath, config, { forkFiles: true, push: true, remote: true });
+  mergeInboxBranches(sidecarPath, config, { forkFiles: true, push: true, remote: true, fetched: true });
   stage("settle-remote");
-  settleCheckouts(sidecarPath, config, inbox, siblings);
+  if (!settledMainTip || branchTip(sidecarPath, `refs/heads/${config.branch}`) !== settledMainTip) {
+    settleCheckouts(sidecarPath, config, inbox, siblings);
+  }
   return {};
 }
 
@@ -216,7 +225,7 @@ export function syncProject(
  * environment is this call's alone.
  */
 function withPublicGit<T>(repo: string, fn: () => T): T {
-  assertRedactionFilterIntact(repo);
+  const drivers = neutralizedDriversAndAssertFilter(repo);
   const { name, email } = sidecarIdentity();
   const overrides: Array<[string, string]> = [
     ["core.hooksPath", os.devNull],
@@ -231,7 +240,7 @@ function withPublicGit<T>(repo: string, fn: () => T): T {
     ["merge.default", "text"],
     ["push.pushOption", ""],
     ["push.followTags", "false"],
-    ...neutralizedDrivers(repo),
+    ...drivers,
   ];
   const env: Record<string, string | undefined> = {
     GIT_AUTHOR_NAME: name,
@@ -263,10 +272,17 @@ function withPublicGit<T>(repo: string, fn: () => T): T {
   }
 }
 
-/** Overrides that turn every merge driver and filter in config, except redaction, into git's own no-ops. */
-function neutralizedDrivers(repo: string): Array<[string, string]> {
+/**
+ * Checks that the redaction filter has no process override and returns
+ * overrides turning every other configured merge driver and filter into a
+ * no-op — in one git config query.
+ */
+function neutralizedDriversAndAssertFilter(repo: string): Array<[string, string]> {
   const keys = git(repo, ["config", "--name-only", "--get-regexp", "^(merge|filter)\\..+\\.(driver|clean|smudge|process)$"], { check: false })
     .stdout.split("\n").filter(Boolean);
+  if (keys.includes(`filter.${REDACTION_FILTER_NAME}.process`)) {
+    throw new SidecarError(`filter.${REDACTION_FILTER_NAME}.process is configured; remove it — a review-gated peer publishes only through sidecar's own redaction filter`);
+  }
   return keys.flatMap((key): Array<[string, string]> => {
     const [section, ...rest] = key.split(".");
     const driver = rest.slice(0, -1).join(".");
@@ -334,9 +350,10 @@ function publishReviewed(
   sidecarPath: string,
   config: SidecarConfig,
   inbox: string,
-  siblings: string[],
+  siblings: SiblingCheckout[],
   stage: (name: string) => void,
   reviewFloor: boolean,
+  settledMainTip?: string,
 ): SyncOutcome {
   stage("fetch");
   withPublicGit(sidecarPath, () => {
@@ -355,7 +372,9 @@ function publishReviewed(
   stage("merge-local");
   mergeInboxBranches(sidecarPath, config, { forkFiles: true, push: false, remote: false });
   stage("settle-remote");
-  settleCheckouts(sidecarPath, config, inbox, siblings);
+  if (!settledMainTip || branchTip(sidecarPath, `refs/heads/${config.branch}`) !== settledMainTip) {
+    settleCheckouts(sidecarPath, config, inbox, siblings);
+  }
   stage("review");
   // Inside withPublicGit so the packet shows the blobs an approval would
   // publish; the reviewer starts outside it, in the caller's environment.
@@ -616,7 +635,7 @@ export function mergePublishedInboxes(sidecarPath: string, config: SidecarConfig
 function mergeFetchedInboxes(sidecarPath: string, config: SidecarConfig, options: { forkFiles: boolean }): number {
   if (!publicTip(sidecarPath, config.branch)) return 0;
   const publicMain = publicRef(config.branch);
-  if (publishedInboxBranches(sidecarPath, config).every((ref) => isAncestor(sidecarPath, ref, publicMain))) {
+  if (!publishedInboxBranches(sidecarPath, config, publicMain).length) {
     console.log("no published inbox branches to merge");
     return 0;
   }
@@ -630,7 +649,7 @@ function mergeFetchedInboxes(sidecarPath: string, config: SidecarConfig, options
         fetchPublic(sidecarPath);
         git(worktree, ["reset", "--hard", publicMain]);
       }
-      const pending = publishedInboxBranches(worktree, config).filter((ref) => !isAncestor(worktree, ref, "HEAD"));
+      const pending = publishedInboxBranches(worktree, config, "HEAD");
       if (!pending.length) {
         console.log("no published inbox branches to merge");
         return 0;
@@ -656,24 +675,36 @@ function mergeFetchedInboxes(sidecarPath: string, config: SidecarConfig, options
   });
 }
 
-/** Every inbox branch as the remote has it, including this checkout's own, as public refs. */
-function publishedInboxBranches(repo: string, config: SidecarConfig): string[] {
+/**
+ * Every inbox branch as the remote has it, as public refs. When `unmergedFrom`
+ * is supplied, asks git for only the refs not yet contained in that commit in a
+ * single graph walk instead of spawning `merge-base --is-ancestor` per ref.
+ */
+function publishedInboxBranches(repo: string, config: SidecarConfig, unmergedFrom?: string): string[] {
   const prefix = inboxPrefix(config);
-  return git(repo, ["for-each-ref", "--format=%(refname)", PUBLIC_REFS])
+  const args = unmergedFrom
+    ? ["for-each-ref", "--no-merged", unmergedFrom, "--format=%(refname)", PUBLIC_REFS]
+    : ["for-each-ref", "--format=%(refname)", PUBLIC_REFS];
+  return git(repo, args)
     .stdout.split(/\r?\n/)
     .map((ref) => ref.trim())
     .filter((ref) => ref && matchesInboxPrefix(prefix, ref.slice(PUBLIC_REFS.length)))
     .sort();
 }
 
+export type SiblingCheckout = {
+  path: string;
+  branch?: string;
+};
+
 /**
- * Brings this checkout and its siblings up to the main branch as it now stands.
+ * Brings this checkout and any siblings that fell behind up to the main branch.
  *
- * Propagation is the cheap half of a sync and deliberately carries no debounce
- * of its own: the objects are already in the shared store, so each sibling is
- * one fast-forward and a working-tree write from current. It runs as the tail
- * of whichever phase advanced the branch, which is to say exactly as often as
- * there is something to move.
+ * Reads the shared store's ref tips once and skips every checkout — including
+ * this one — whose inbox branch already points at `main`. That keeps an idle
+ * sync from touching O(siblings) working trees or emitting FSEvents when
+ * nothing moved. Returns the `main` tip settled to (if any) so a later phase
+ * can skip re-running when `main` has not moved since.
  *
  * Siblings are best effort. One mid-edit is dirty and gets skipped — its own
  * watcher reconciles it moments later — and no sibling may fail the sync that
@@ -683,64 +714,133 @@ export function settleCheckouts(
   sidecarPath: string,
   config: SidecarConfig,
   inbox: string,
-  siblings: string[],
-): void {
-  refreshInboxFromMain(sidecarPath, config, inbox);
+  siblings: ReadonlyArray<SiblingCheckout>,
+): string | undefined {
+  const mainRef = `refs/heads/${config.branch}`;
+  const inboxRef = `refs/heads/${inbox}`;
+  const prefix = inboxPrefix(config);
+  const tips = refTips(sidecarPath, [mainRef, inboxRef, `refs/heads/${prefix}`]);
+  const mainTip = tips.get(mainRef);
+  if (!mainTip) return undefined;
+
+  const inboxTip = tips.get(inboxRef);
+  if (inboxTip && inboxTip !== mainTip) {
+    refreshInboxFromMain(sidecarPath, config, inbox);
+  }
 
   let settled = 0;
   for (const sibling of siblings) {
+    if (sibling.branch && tips.get(`refs/heads/${sibling.branch}`) === mainTip) continue;
     try {
       // A dirty checkout or its failing required filter belongs to that
       // sibling's next sync. Never rebind its policy to get this sync through.
-      if (isDirty(sibling)) continue;
-      if (git(sibling, ["merge", "--ff-only", config.branch], { check: false }).status === 0) settled += 1;
+      if (isDirty(sibling.path)) continue;
+      if (git(sibling.path, ["merge", "--ff-only", config.branch], { check: false }).status === 0) settled += 1;
     } catch (error) {
       logSidecarEvent("settle-skip", {
-        sidecarPath: sibling,
+        sidecarPath: sibling.path,
         // Git's message can quote a path nobody has reviewed yet.
         ...(reviewRequired(config) ? {} : { message: error instanceof Error ? error.message : String(error) }),
       });
     }
   }
   if (settled) logSidecarEvent("settle", { sidecarPath, siblings: settled });
+  return mainTip;
+}
+
+type WorktreeEntry = {
+  path: string;
+  branch?: string;
+  prunable: boolean;
+  locked: boolean;
+};
+
+/** Parses `git worktree list --porcelain` stanzas into structured entries. */
+export function parseWorktreeList(stdout: string): WorktreeEntry[] {
+  const entries: WorktreeEntry[] = [];
+  let current: WorktreeEntry | undefined;
+  const flush = (): void => {
+    if (current) entries.push(current);
+    current = undefined;
+  };
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      flush();
+      continue;
+    }
+    if (line.startsWith("worktree ")) {
+      flush();
+      current = { path: line.slice("worktree ".length).trim(), prunable: false, locked: false };
+    } else if (current && line.startsWith("branch ")) {
+      current.branch = line.slice("branch ".length).trim().replace(/^refs\/heads\//, "");
+    } else if (current && (line === "prunable" || line.startsWith("prunable "))) {
+      current.prunable = true;
+    } else if (current && (line === "locked" || line.startsWith("locked "))) {
+      current.locked = true;
+    }
+  }
+  flush();
+  return entries;
 }
 
 /**
- * The other working copies of this sidecar on this machine.
+ * The other live working copies of this sidecar on this machine.
  *
  * Asked of git rather than of the instance registry: the worktree list is the
  * authoritative set, it needs no bookkeeping to stay true, and it is right even
- * where the registry is unavailable.
+ * where the registry is unavailable. Prunable or missing worktrees are skipped
+ * immediately so they are never retried; for nested sidecars, `git worktree
+ * prune --expire 1.week.ago` cleans up long-gone entries without immediately
+ * deleting recently moved checkouts before `repairLinkedCheckout` can reconnect
+ * them (plain `git worktree prune` without `--expire` prunes at once).
  */
-function siblingCheckouts(sidecarPath: string, config: SidecarConfig): string[] {
+export function siblingCheckouts(sidecarPath: string, config: SidecarConfig): SiblingCheckout[] {
   const result = git(sidecarPath, ["worktree", "list", "--porcelain"], { check: false });
   if (result.status !== 0) return [];
   const self = realpathOr(sidecarPath);
   const prefix = inboxPrefix(config);
 
-  // Only a checkout parked on an inbox branch is sidecar's. That rules out the
-  // detached merge scratch worktree, one mid-switch on the main branch, and — in
-  // a standalone repo, where the sidecar is the user's own repo — the user's own
-  // worktrees, whatever branch they hold. Narrowing here rather than at the
-  // point of use keeps the count honest: it is what decides whether the local
-  // phase is worth running at all, and worktrees it would never settle used to
-  // buy a whole merge pass that settled nothing.
-  //
-  // The listing already names each branch, so this costs no extra git call. A
-  // detached worktree has no branch line and so is never collected.
-  const siblings: string[] = [];
-  let checkout = "";
-  for (const line of result.stdout.split(/\r?\n/)) {
-    if (line.startsWith("worktree ")) {
-      checkout = line.slice("worktree ".length).trim();
-    } else if (line.startsWith("branch ")) {
-      const branch = line.slice("branch ".length).trim().replace(/^refs\/heads\//, "");
-      if (checkout && realpathOr(checkout) !== self && matchesInboxPrefix(prefix, branch)) {
-        siblings.push(checkout);
-      }
+  const entries = parseWorktreeList(result.stdout);
+  let prunableCount = 0;
+  const siblings: SiblingCheckout[] = [];
+
+  // Only a live checkout parked on an inbox branch is sidecar's. That rules out
+  // the detached merge scratch worktree, one mid-switch on the main branch,
+  // deleted worktrees awaiting pruning, and — in a standalone repo — the user's
+  // own worktrees.
+  for (const entry of entries) {
+    if (entry.prunable) {
+      if (!entry.locked) prunableCount += 1;
+      continue;
+    }
+    if (!fs.existsSync(entry.path)) continue;
+    if (entry.branch && realpathOr(entry.path) !== self && matchesInboxPrefix(prefix, entry.branch)) {
+      siblings.push({ path: entry.path, branch: entry.branch });
     }
   }
+  if (prunableCount > 0 && !isStandalone(config)) {
+    git(sidecarPath, ["worktree", "prune", "--expire", "1.week.ago"], { check: false });
+    logSidecarEvent("worktree-prune", { sidecarPath, pruned: prunableCount });
+  }
   return siblings;
+}
+
+function refTips(repo: string, patterns: string[]): Map<string, string> {
+  if (!patterns.length) return new Map();
+  const result = git(repo, ["for-each-ref", "--format=%(refname) %(objectname)", ...patterns], { check: false });
+  if (result.status !== 0) return new Map();
+  const tips = new Map<string, string>();
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (!line) continue;
+    const space = line.indexOf(" ");
+    if (space > 0) tips.set(line.slice(0, space), line.slice(space + 1).trim());
+  }
+  return tips;
+}
+
+function branchTip(repo: string, ref: string): string | undefined {
+  return refTips(repo, [ref]).get(ref);
 }
 
 // ---------------------------------------------------------------------------
@@ -888,29 +988,37 @@ export function readFleetHealth(sidecarPath: string): FleetHealthEntry[] {
 export function mergeInboxBranches(
   sidecarPath: string,
   config: SidecarConfig,
-  options: { forkFiles: boolean; push: boolean; remote: boolean },
+  options: { forkFiles: boolean; push: boolean; remote: boolean; fetched?: boolean },
 ): number {
   // No clean checkout required: the merge runs in a scratch worktree, and a
   // sync's snapshot has already captured what this one is merging. An edit
   // landing since is the next sync's to capture — failing this one for it
   // meant a sync could never finish while someone kept typing.
-  ensureCommitIdentity(sidecarPath);
 
   // Most syncs have no merge work. Detect that from refs alone, before paying
   // for a worktree checkout — asking exactly what the merge loop would ask, so
   // the two cannot disagree: is any inbox branch still outside local main? A
   // local merge sees only what this machine holds and does not fetch; a remote
-  // one fetches first, so the same question also covers the other machines.
-  if (options.remote) fetch(sidecarPath, false);
+  // one fetches first (unless the caller just fetched), so the same question
+  // also covers the other machines.
+  if (options.remote && !options.fetched) fetch(sidecarPath, false);
+  const localMainRef = `refs/heads/${config.branch}`;
+  const remoteMainRef = `refs/remotes/origin/${config.branch}`;
+  const mainRefs = refTips(sidecarPath, [localMainRef, remoteMainRef]);
+  const localMain = mainRefs.get(localMainRef);
+  const remoteMain = mainRefs.get(remoteMainRef);
+  const mainMatches = localMain !== undefined && localMain === remoteMain;
+  const mainHasRemote = !remoteMain || !localMain || mainMatches || isAncestor(sidecarPath, remoteMain, localMain);
+
   // A main that lacks the remote's latest is work too, merge or not: bringing
   // it current is ensureMainBranch's job, inside the worktree below.
-  if (!hasPendingInboxWork(sidecarPath, config) && mainContainsRemote(sidecarPath, config)) {
+  if (!hasPendingInboxWork(sidecarPath, config, localMain) && mainHasRemote) {
     // Nothing to merge, but the local phase advances main before the remote
     // phase runs, so main is routinely owed to the remote with no merge behind
     // it. Sending a branch needs no checkout — and so needs no worktree. A
     // rejected push means another machine moved main and this is a real
     // reconcile after all, so fall through and do it properly.
-    if (options.push && !mainMatchesRemote(sidecarPath, config)) {
+    if (options.push && !mainMatches) {
       const push = git(sidecarPath, ["push", "--no-follow-tags", "origin", `refs/heads/${config.branch}:refs/heads/${config.branch}`], {
         check: false,
       });
@@ -924,6 +1032,8 @@ export function mergeInboxBranches(
       return 0;
     }
   }
+
+  ensureCommitIdentity(sidecarPath);
 
   // Merging switches branches, which rewrites working-tree files from
   // committed (redacted) blobs. The user's checkout keeps the unredacted
@@ -940,7 +1050,7 @@ export function mergeInboxBranches(
   // switching to it. Sidecar owns this checkout's branch, so move back to the
   // inbox branch rather than merging in place and rewriting the user's files —
   // once nothing uncommitted rides along.
-  if (git(sidecarPath, ["branch", "--show-current"]).stdout.trim() === config.branch) {
+  if (currentBranch(sidecarPath) === config.branch) {
     ensureClean(sidecarPath);
     ensureInboxBranch(sidecarPath, config, expandInbox(config, sidecarPath));
   }
@@ -978,27 +1088,56 @@ function withScratchWorktree<T>(sidecarPath: string, config: SidecarConfig, star
 function mainMatchesRemote(repo: string, config: SidecarConfig): boolean {
   const localRef = `refs/heads/${config.branch}`;
   const remoteRef = `refs/remotes/origin/${config.branch}`;
-  const refs = new Map(
-    git(repo, ["for-each-ref", "--format=%(refname) %(objectname)", localRef, remoteRef])
-      .stdout.split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => line.split(" ", 2) as [string, string]),
-  );
+  const refs = refTips(repo, [localRef, remoteRef]);
   const local = refs.get(localRef);
   const remote = refs.get(remoteRef);
   return local !== undefined && local === remote;
 }
 
-/** Whether local main already holds everything the remote's main does. */
-function mainContainsRemote(repo: string, config: SidecarConfig): boolean {
-  if (!remoteRefExists(repo, config.branch) || !branchExists(repo, config.branch)) return true;
-  return isAncestor(repo, `origin/${config.branch}`, `refs/heads/${config.branch}`);
+/**
+ * Inbox branches not yet merged into `target`, in a single `for-each-ref
+ * --no-merged` walk instead of spawning `merge-base --is-ancestor` per branch.
+ * Preserves `pendingInboxBranches`'s local-claims-remote rule.
+ */
+function unmergedPendingInboxBranches(repo: string, config: SidecarConfig, target: string): string[] {
+  const prefix = inboxPrefix(config);
+  const unmerged = git(
+    repo,
+    ["for-each-ref", "--no-merged", target, "--format=%(refname)", "refs/heads/", "refs/remotes/origin/"],
+    { check: false },
+  );
+  if (unmerged.status !== 0) {
+    return pendingInboxBranches(repo, config).filter((branch) => !isAncestor(repo, branch, target));
+  }
+  const refs = unmerged.stdout.split(/\r?\n/).map((ref) => ref.trim()).filter(Boolean);
+  const local: string[] = [];
+  const remoteCandidates: Array<{ short: string; branch: string }> = [];
+  for (const ref of refs) {
+    if (ref.startsWith("refs/heads/")) {
+      const branch = ref.slice("refs/heads/".length);
+      if (matchesInboxPrefix(prefix, branch)) local.push(branch);
+    } else if (ref.startsWith("refs/remotes/origin/")) {
+      const short = ref.slice("refs/remotes/".length);
+      const branch = remoteBranchName(short);
+      if (short !== "origin/HEAD" && matchesInboxPrefix(prefix, branch)) {
+        remoteCandidates.push({ short, branch });
+      }
+    }
+  }
+  if (!remoteCandidates.length) return local.sort();
+  // A remote inbox shadowed by a local branch of the same name is claimed by
+  // the local ref (even when the local ref is already merged).
+  const localClaims = refTips(repo, remoteCandidates.map(({ branch }) => `refs/heads/${branch}`));
+  const remote = remoteCandidates
+    .filter(({ branch }) => !localClaims.has(`refs/heads/${branch}`))
+    .map(({ short }) => short);
+  return [...local, ...remote].sort();
 }
 
 /** Whether any inbox branch still sits outside the local main branch. */
-function hasPendingInboxWork(repo: string, config: SidecarConfig): boolean {
-  const main = `refs/heads/${config.branch}`;
-  return pendingInboxBranches(repo, config).some((branch) => !isAncestor(repo, branch, main));
+function hasPendingInboxWork(repo: string, config: SidecarConfig, localMain?: string): boolean {
+  if (!localMain) return pendingInboxBranches(repo, config).length > 0;
+  return unmergedPendingInboxBranches(repo, config, localMain).length > 0;
 }
 
 function mergeInboxBranchesAt(
@@ -1017,9 +1156,7 @@ function mergeInboxBranchesAt(
     if (attempt > 1) fetch(sidecarPath, false);
     ensureMainBranch(sidecarPath, config);
 
-    const inboxBranches = pendingInboxBranches(sidecarPath, config).filter(
-      (remoteBranch) => !isAncestor(sidecarPath, remoteBranch, "HEAD"),
-    );
+    const inboxBranches = unmergedPendingInboxBranches(sidecarPath, config, "HEAD");
     // Nothing left to merge is not the same as nothing left to do: the local
     // phase merges into main before the remote phase runs, so by here the work
     // is routinely already in main and still owed to the remote.
@@ -1437,7 +1574,7 @@ export function ensureMainBranch(repo: string, config: SidecarConfig): void {
 }
 
 export function ensureInboxBranch(repo: string, config: SidecarConfig, inbox: string): void {
-  const current = git(repo, ["branch", "--show-current"]).stdout.trim();
+  const current = currentBranch(repo);
   if (current === inbox) return;
 
   if (branchExists(repo, inbox)) {
@@ -1497,6 +1634,7 @@ export function snapshot(
   message = "sidecar snapshot",
   redactionMode: RedactionMode = DEFAULT_REDACTION_MODE,
   policy?: RedactionPolicy,
+  options?: { filterRewired?: boolean },
 ): boolean {
   // A failed or manual merge can leave cleanly merged content in the index.
   // Never turn that partial operation into an automatic snapshot, even if a
@@ -1509,7 +1647,7 @@ export function snapshot(
   // forever; renormalize forces every tracked file back through the filter.
   // Deletions are staged first: renormalize stats every path still in the
   // index, and a tracked file gone from the working tree would fail it.
-  const rewired = ensureRedactionFilter(repo, redactionMode, policy);
+  const rewired = options?.filterRewired ?? ensureRedactionFilter(repo, redactionMode, policy);
   // Filter config is shared by linked worktrees and may be repaired by merge
   // or init before this snapshot. Record the applied semantics beside each
   // checkout's index, only after it has staged and committed successfully.
@@ -1517,12 +1655,24 @@ export function snapshot(
   const revision = `${REDACTION_FILTER_REVISION}:${redactionMode}:${rulesFingerprint(policy?.rules)}`;
   let appliedRevision = "";
   try { appliedRevision = fs.readFileSync(revisionPath, "utf8"); } catch { /* first snapshot */ }
+  // When policy and filter wiring are unchanged, check cleanliness before
+  // staging so clean syncs skip `git add -A`. Keep optional locks enabled here
+  // (unlike read-only daemon polls) so git refreshes stale stat cache entries
+  // once instead of re-running the clean filter on every future poll; git only
+  // writes the index when stat metadata actually changed. Explicit untracked
+  // and submodule flags match `git add -A` even when repo/global config sets
+  // `status.showUntrackedFiles = no`, and a broken clean filter still fails
+  // `git status` closed.
+  if (!rewired && appliedRevision === revision && !git(repo, [...DIRTY_STATUS_ARGS]).stdout.trim()) {
+    console.log("no sidecar changes to snapshot");
+    return false;
+  }
   git(repo, ["add", "-A"]);
   if ((rewired || appliedRevision !== revision) && hasAnyCommit(repo)) {
     git(repo, ["add", "--renormalize", "."]);
   }
   if (git(repo, ["diff", "--cached", "--quiet"], { check: false }).status === 0) {
-    fs.writeFileSync(revisionPath, revision, "utf8");
+    if (appliedRevision !== revision) fs.writeFileSync(revisionPath, revision, "utf8");
     console.log("no sidecar changes to snapshot");
     return false;
   }
@@ -1796,12 +1946,28 @@ function decodeUtf8Text(data: Buffer): string | undefined {
   }
 }
 
-export function syncBranchBeforePush(repo: string, branch: string, config: SidecarConfig): void {
-  fetch(repo, true, false);
-  if (!remoteRefExists(repo, branch)) return;
+/**
+ * Reconciles `branch` with `origin/<branch>` before pushing. Returns true when
+ * `origin/<branch>` already points at the same commit as local `branch` (so a
+ * push would be a no-op).
+ */
+export function syncBranchBeforePush(
+  repo: string,
+  branch: string,
+  config: SidecarConfig,
+  options: { fetched?: boolean } = {},
+): boolean {
+  if (!options.fetched) fetch(repo, true, false);
+  const localRef = `refs/heads/${branch}`;
+  const remoteRef = `refs/remotes/origin/${branch}`;
+  const refs = refTips(repo, [localRef, remoteRef]);
+  const local = refs.get(localRef);
+  const remote = refs.get(remoteRef);
+  if (!remote) return false;
+  if (local && local === remote) return true;
 
   const remoteBranch = `origin/${branch}`;
-  if (isAncestor(repo, remoteBranch, "HEAD")) return;
+  if (isAncestor(repo, remoteBranch, "HEAD")) return false;
 
   if (isDirty(repo)) {
     throw new SidecarError(
@@ -1812,13 +1978,13 @@ export function syncBranchBeforePush(repo: string, branch: string, config: Sidec
 
   if (isAncestor(repo, "HEAD", remoteBranch)) {
     git(repo, ["merge", "--ff-only", remoteBranch]);
-    return;
+    return true;
   }
 
   // Rebasing can combine clean hunks before canonical merging ever sees the
   // file. Reconcile divergent inbox tips with the same whole-file policy.
   mergeInboxBranch(repo, { ...config, branch }, remoteBranch, { forkFiles: true });
-
+  return false;
 }
 
 /**
@@ -1831,12 +1997,13 @@ export function syncBranchBeforePush(repo: string, branch: string, config: Sidec
  * clean filter and so can count an original as already committed.
  */
 function refreshInboxFromMain(repo: string, config: SidecarConfig, inbox: string): void {
-  if (!branchExists(repo, inbox) || !branchExists(repo, config.branch)) return;
   if (isDirty(repo)) {
     logSidecarEvent("settle-deferred", { sidecarPath: repo });
     return;
   }
-  git(repo, ["switch", inbox]);
+  if (currentBranch(repo) !== inbox) {
+    git(repo, ["switch", inbox]);
+  }
   const result = git(repo, ["merge", "--ff-only", config.branch], { check: false });
   if (result.status === 0) return;
   // An edit that landed between the check and the merge can stop it, and is

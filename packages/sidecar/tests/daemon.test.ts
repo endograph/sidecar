@@ -5,7 +5,21 @@ import { EventEmitter } from "node:events";
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { compileGitignoreMatcher, refreshWatchers, reviewDueAt, scheduleFor, selectWatchTargets, watchIgnoreMatcher } from "../src/daemon.js";
+import {
+  MAX_IDLE_INTERVAL_SECONDS,
+  SIBLING_HEALTH_REFRESH_MS,
+  compileGitignoreMatcher,
+  createDaemonState,
+  groupInstancesByStore,
+  isCycleDue,
+  nextCycleIntervalSeconds,
+  refreshWatchers,
+  reviewDueAt,
+  runCycle,
+  scheduleFor,
+  selectWatchTargets,
+  watchIgnoreMatcher,
+} from "../src/daemon.js";
 import type { SidecarInstance } from "../src/cli.js";
 import * as cli from "../src/cli.js";
 
@@ -147,15 +161,9 @@ describe("watcher refresh", () => {
     const initial = Object.assign(new EventEmitter(), { close: vi.fn(async () => undefined) });
     const replacement = Object.assign(new EventEmitter(), { close: vi.fn(async () => undefined) });
     watch.mockReturnValueOnce(initial).mockReturnValueOnce(replacement);
-    const state: Parameters<typeof refreshWatchers>[0] = {
-      options: { once: false, intervalSeconds: 600, debounceSeconds: 60 },
-      // Mark the peer as syncing so events queue another sync without spawning anything.
-      syncing: new Set([instance.configPath]), syncingFamilies: new Set(),
-      lastRemoteSyncAt: new Map(), remoteTimers: new Map(), pendingTimers: new Map(),
-      trailingPending: new Set(), failures: new Map(), skipUntilCycle: new Map(),
-      misses: new Map(), watchers: new Map(), cycleCount: 0, lastWatchCount: -1,
-      refreshing: false, refreshPending: false, staleNotified: false,
-    };
+    const state = createDaemonState({ once: false, intervalSeconds: 600, debounceSeconds: 60 });
+    // Mark the peer as syncing so events queue another sync without spawning anything.
+    state.syncing.add(instance.configPath);
     await refreshWatchers(state);
     expect(watch.mock.calls[0][1].ignored(notesPath, notesStats)).toBe(true);
 
@@ -291,5 +299,308 @@ describe("reviewDueAt", () => {
   test("an overdue review a sync left behind waits a debounce, and never less than the settle window", () => {
     expect(reviewDueAt(now - 1, "after-sync", now, 60_000, false)).toBe(now + 60_000);
     expect(reviewDueAt(now - 1, "after-sync", now, 0, false)).toBe(now + 5000);
+  });
+});
+
+function seedGitCheckout(dir: string): void {
+  fs.mkdirSync(path.join(dir, ".git", "objects"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/sidecar-inbox/u/main\n", "utf8");
+}
+
+function seedLinkedWorktreeCheckout(primarySidecar: string, wtSidecar: string, name: string): void {
+  const wtGitDir = path.join(primarySidecar, ".git", "worktrees", name);
+  fs.mkdirSync(wtGitDir, { recursive: true });
+  fs.writeFileSync(path.join(wtGitDir, "HEAD"), `ref: refs/heads/sidecar-inbox/u/${name}\n`, "utf8");
+  fs.writeFileSync(path.join(wtGitDir, "commondir"), "../..\n", "utf8");
+  fs.mkdirSync(wtSidecar, { recursive: true });
+  fs.writeFileSync(path.join(wtSidecar, ".git"), `gitdir: ${wtGitDir}\n`, "utf8");
+}
+
+describe("idle cycle backoff", () => {
+  test("doubles the poll interval on consecutive quiet cycles up to the cap", () => {
+    expect(nextCycleIntervalSeconds(600, 0)).toBe(600);
+    expect(nextCycleIntervalSeconds(600, 1)).toBe(1200);
+    expect(nextCycleIntervalSeconds(600, 2)).toBe(2400);
+    expect(nextCycleIntervalSeconds(600, 3)).toBe(MAX_IDLE_INTERVAL_SECONDS);
+    expect(nextCycleIntervalSeconds(600, 10)).toBe(MAX_IDLE_INTERVAL_SECONDS);
+    // A peer already configured for a longer interval stays at that interval.
+    expect(nextCycleIntervalSeconds(7200, 0)).toBe(7200);
+    expect(nextCycleIntervalSeconds(7200, 5)).toBe(7200);
+  });
+
+  test("skips recently synced and idle-backed-off stores until due", () => {
+    const t0 = 10_000_000;
+    expect(isCycleDue(undefined, t0, 600, 600, 0)).toBe(true);
+    // Recent watch sync 60s ago skips the next default cycle.
+    expect(isCycleDue(t0, t0 + 60_000, 600, 600, 0)).toBe(false);
+    expect(isCycleDue(t0, t0 + 600_000, 600, 600, 0)).toBe(true);
+    // After 1 quiet cycle, waits 1200s instead of 600s.
+    expect(isCycleDue(t0, t0 + 600_000, 600, 600, 1)).toBe(false);
+    expect(isCycleDue(t0, t0 + 1_200_000, 600, 600, 1)).toBe(true);
+    // Configured interval longer than daemon poll keeps one-cycle lookahead slack.
+    expect(isCycleDue(t0, t0 + 2_999_000, 3600, 600, 0)).toBe(false);
+    expect(isCycleDue(t0, t0 + 3_000_000, 3600, 600, 0)).toBe(true);
+  });
+});
+
+describe("groupInstancesByStore", () => {
+  test("groups linked worktrees with their primary clone and isolates independent clones and missing checkouts", () => {
+    const primary = makeInstance("primary", undefined);
+    seedGitCheckout(primary.sidecarPath);
+    const wt1 = makeInstance("wt1", undefined);
+    seedLinkedWorktreeCheckout(primary.sidecarPath, wt1.sidecarPath, "wt1");
+    const wt2 = makeInstance("wt2", undefined);
+    seedLinkedWorktreeCheckout(primary.sidecarPath, wt2.sidecarPath, "wt2");
+    const independent = makeInstance("independent", undefined);
+    seedGitCheckout(independent.sidecarPath);
+    const missingCheckout = makeInstance("missing", undefined);
+    fs.rmSync(missingCheckout.sidecarPath, { recursive: true, force: true });
+
+    // Put a linked worktree first to confirm the primary clone is still elected representative.
+    const groups = groupInstancesByStore([wt1, primary, independent, wt2, missingCheckout]);
+
+    expect(groups).toHaveLength(3);
+    const shared = groups.find((g) => g.representative === primary)!;
+    expect(shared.siblings).toEqual([wt1, wt2]);
+    expect(groups.find((g) => g.representative === independent)?.siblings).toEqual([]);
+    expect(groups.find((g) => g.representative === missingCheckout)?.siblings).toEqual([]);
+  });
+  test("keeps distinct peers separate even if they point at the same store", () => {
+    const primary = makeInstance("peer-a", undefined);
+    seedGitCheckout(primary.sidecarPath);
+    const secondPeerConfig = path.join(primary.root, ".sidecar.notes");
+    fs.writeFileSync(secondPeerConfig, 'remote = "git@example.com:y.git"\n', "utf8");
+    const secondPeer: SidecarInstance = { ...primary, configPath: secondPeerConfig };
+
+    const groups = groupInstancesByStore([primary, secondPeer]);
+
+    expect(groups).toHaveLength(2);
+    expect(groups.every((g) => g.siblings.length === 0)).toBe(true);
+  });
+});
+
+describe("runCycle", () => {
+  test("deduplicates linked worktrees to one remote sync and snapshots only dirty siblings", async () => {
+    const primary = makeInstance("family-primary", undefined);
+    seedGitCheckout(primary.sidecarPath);
+    const cleanSibling = makeInstance("family-clean", undefined);
+    seedLinkedWorktreeCheckout(primary.sidecarPath, cleanSibling.sidecarPath, "clean");
+    const dirtySibling = makeInstance("family-dirty", undefined);
+    seedLinkedWorktreeCheckout(primary.sidecarPath, dirtySibling.sidecarPath, "dirty");
+
+    vi.spyOn(cli, "readSettings").mockReturnValue({ daemonEnabled: true, autoUpdate: false });
+    vi.spyOn(cli, "readInstances").mockReturnValue([cleanSibling, primary, dirtySibling]);
+    vi.spyOn(cli, "logSidecarEvent").mockImplementation(() => undefined);
+
+    const calls: Array<{ key: string; trigger: string; localOnly?: boolean; skipRemoteArm?: boolean }> = [];
+    const state = createDaemonState({ once: false, intervalSeconds: 600, debounceSeconds: 60 });
+
+    await runCycle(state, {
+      isDirty: async (key) => key === dirtySibling.configPath,
+      refsFingerprint: async () => "refs/heads/main aaa",
+      sync: async (_state, key, trigger, options) => {
+        calls.push({ key, trigger, localOnly: options?.localOnly, skipRemoteArm: options?.skipRemoteArm });
+        return true;
+      },
+    });
+
+    expect(calls).toEqual([
+      { key: dirtySibling.configPath, trigger: "cycle", localOnly: true, skipRemoteArm: true },
+      { key: primary.configPath, trigger: "cycle", localOnly: undefined, skipRemoteArm: undefined },
+    ]);
+  });
+
+  test("backs off quiet cycles and resets immediately when refs change or runner becomes dirty", async () => {
+    const repo = makeInstance("quiet", undefined);
+    seedGitCheckout(repo.sidecarPath);
+    vi.spyOn(cli, "readSettings").mockReturnValue({ daemonEnabled: true, autoUpdate: false });
+    vi.spyOn(cli, "readInstances").mockReturnValue([repo]);
+    vi.spyOn(cli, "logSidecarEvent").mockImplementation(() => undefined);
+
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    let currentRef = "refs/heads/main aaa";
+    let dirty = false;
+    let syncedCount = 0;
+
+    const state = createDaemonState({ once: false, intervalSeconds: 600, debounceSeconds: 60 });
+    const deps = {
+      isDirty: async () => dirty,
+      refsFingerprint: async () => currentRef,
+      sync: async () => {
+        syncedCount += 1;
+        return true;
+      },
+    };
+
+    // Cycle 1: first sync runs; refs unchanged -> idleCycles becomes 1 (next interval 1200s).
+    await runCycle(state, deps);
+    expect(syncedCount).toBe(1);
+
+    // Cycle 2 at +600s: clean and backed off -> skipped.
+    now += 600_000;
+    await runCycle(state, deps);
+    expect(syncedCount).toBe(1);
+
+    // Cycle 3 at +1200s: runs; remote change arrives during sync -> idleCycles resets to 0.
+    now += 600_000;
+    await runCycle(state, {
+      ...deps,
+      sync: async () => {
+        syncedCount += 1;
+        currentRef = "refs/heads/main bbb";
+        return true;
+      },
+    });
+    expect(syncedCount).toBe(2);
+
+    // Cycle 4 at +600s: runs on base cadence because remote activity reset backoff, then backs off again.
+    now += 600_000;
+    await runCycle(state, deps);
+    expect(syncedCount).toBe(3);
+
+    // Cycle 5 at +600s: would be skipped by idle backoff, but a dirty runner still syncs immediately.
+    now += 600_000;
+    dirty = true;
+    await runCycle(state, deps);
+    expect(syncedCount).toBe(4);
+  });
+
+  test("promotes a healthy sibling when the primary is in failure backoff", async () => {
+    const primary = makeInstance("backoff-primary", undefined);
+    seedGitCheckout(primary.sidecarPath);
+    const siblingA = makeInstance("backoff-sib-a", undefined);
+    seedLinkedWorktreeCheckout(primary.sidecarPath, siblingA.sidecarPath, "a");
+    const siblingB = makeInstance("backoff-sib-b", undefined);
+    seedLinkedWorktreeCheckout(primary.sidecarPath, siblingB.sidecarPath, "b");
+
+    vi.spyOn(cli, "readSettings").mockReturnValue({ daemonEnabled: true, autoUpdate: false });
+    vi.spyOn(cli, "readInstances").mockReturnValue([primary, siblingA, siblingB]);
+    vi.spyOn(cli, "logSidecarEvent").mockImplementation(() => undefined);
+
+    const state = createDaemonState({ once: false, intervalSeconds: 600, debounceSeconds: 60 });
+    state.skipUntilCycle.set(primary.configPath, 10);
+
+    const calls: Array<{ key: string; localOnly?: boolean }> = [];
+    await runCycle(state, {
+      isDirty: async (key) => key === siblingB.configPath,
+      refsFingerprint: async () => "refs/heads/main aaa",
+      sync: async (_state, key, _trigger, options) => {
+        calls.push({ key, localOnly: options?.localOnly });
+        return true;
+      },
+    });
+
+    expect(calls).toEqual([
+      { key: siblingB.configPath, localOnly: true },
+      { key: siblingA.configPath, localOnly: undefined },
+    ]);
+  });
+
+  test("rotates a clean sibling approaching health staleness into the store's single remote sync", async () => {
+    const now = Date.parse("2026-12-09T12:00:00.000Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+
+    const primary = makeInstance("health-primary", new Date(now - 60_000).toISOString());
+    seedGitCheckout(primary.sidecarPath);
+    const freshSibling = makeInstance("health-fresh", new Date(now - 30 * 60_000).toISOString());
+    seedLinkedWorktreeCheckout(primary.sidecarPath, freshSibling.sidecarPath, "fresh");
+    const staleSibling = makeInstance("health-stale", new Date(now - SIBLING_HEALTH_REFRESH_MS - 60_000).toISOString());
+    seedLinkedWorktreeCheckout(primary.sidecarPath, staleSibling.sidecarPath, "stale");
+
+    vi.spyOn(cli, "readSettings").mockReturnValue({ daemonEnabled: true, autoUpdate: false });
+    vi.spyOn(cli, "readInstances").mockReturnValue([primary, freshSibling, staleSibling]);
+    vi.spyOn(cli, "logSidecarEvent").mockImplementation(() => undefined);
+
+    const state = createDaemonState({ once: false, intervalSeconds: 600, debounceSeconds: 60 });
+    const groupKey = groupInstancesByStore([primary, freshSibling, staleSibling])[0].key;
+    state.storeLastRemoteSyncAt.set(groupKey, now - 60_000);
+    state.storeIdleCycles.set(groupKey, 3);
+
+    const syncedKeys: string[] = [];
+    await runCycle(state, {
+      isDirty: async () => false,
+      refsFingerprint: async () => "refs/heads/main aaa",
+      sync: async (_state, key) => {
+        syncedKeys.push(key);
+        return true;
+      },
+    });
+
+    // Only the stale sibling runs the store's single remote sync; primary is not synced twice.
+    expect(syncedKeys).toEqual([staleSibling.configPath]);
+  });
+
+  test("rotates a never-remotely-synced sibling for health and skips members currently syncing", async () => {
+    const now = Date.parse("2026-12-09T12:00:00.000Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+
+    const primary = makeInstance("never-primary", new Date(now - 60_000).toISOString());
+    seedGitCheckout(primary.sidecarPath);
+    const syncingSibling = makeInstance("never-syncing", undefined);
+    seedLinkedWorktreeCheckout(primary.sidecarPath, syncingSibling.sidecarPath, "syncing");
+    const neverSyncedSibling = makeInstance("never-synced", undefined);
+    seedLinkedWorktreeCheckout(primary.sidecarPath, neverSyncedSibling.sidecarPath, "never");
+
+    vi.spyOn(cli, "readSettings").mockReturnValue({ daemonEnabled: true, autoUpdate: false });
+    vi.spyOn(cli, "readInstances").mockReturnValue([primary, syncingSibling, neverSyncedSibling]);
+    vi.spyOn(cli, "logSidecarEvent").mockImplementation(() => undefined);
+
+    const state = createDaemonState({ once: false, intervalSeconds: 600, debounceSeconds: 60 });
+    state.syncing.add(syncingSibling.configPath);
+    const groupKey = groupInstancesByStore([primary, syncingSibling, neverSyncedSibling])[0].key;
+    state.storeLastRemoteSyncAt.set(groupKey, now - 60_000);
+    state.storeIdleCycles.set(groupKey, 3);
+
+    const syncedKeys: string[] = [];
+    await runCycle(state, {
+      isDirty: async () => false,
+      refsFingerprint: async () => "refs/heads/main aaa",
+      sync: async (_state, key) => {
+        syncedKeys.push(key);
+        return true;
+      },
+    });
+
+    expect(syncedKeys).toEqual([neverSyncedSibling.configPath]);
+  });
+
+  test("drops missing directories after 3 misses and prunes worktrees on surviving nested stores", async () => {
+    const surviving = makeInstance("surviving", undefined);
+    seedGitCheckout(surviving.sidecarPath);
+    const gone = makeInstance("gone", undefined);
+    fs.rmSync(gone.root, { recursive: true, force: true });
+    const missingConfigOnly = makeInstance("missing-config", undefined);
+    fs.rmSync(missingConfigOnly.configPath, { force: true });
+
+    vi.spyOn(cli, "readSettings").mockReturnValue({ daemonEnabled: true, autoUpdate: false });
+    vi.spyOn(cli, "readInstances").mockReturnValue([surviving, gone, missingConfigOnly]);
+    const unregister = vi.spyOn(cli, "unregisterInstance").mockImplementation(() => undefined);
+    const log = vi.spyOn(cli, "logSidecarEvent").mockImplementation(() => undefined);
+    const prunedStores: string[] = [];
+
+    const state = createDaemonState({ once: false, intervalSeconds: 600, debounceSeconds: 60 });
+    const deps = {
+      isDirty: async () => false,
+      refsFingerprint: async () => "refs/heads/main aaa",
+      pruneWorktrees: async (sidecarPath: string) => { prunedStores.push(sidecarPath); },
+      sync: async () => true,
+    };
+
+    // Miss 1 and 2: keep the 3-miss grace for unmounted volumes / moved repos.
+    await runCycle(state, deps);
+    await runCycle(state, deps);
+    expect(unregister).not.toHaveBeenCalled();
+    expect(prunedStores).toEqual([]);
+    expect(log).toHaveBeenCalledWith("daemon-skip", { root: gone.root, reason: "directory-missing", misses: 1 });
+    expect(log).toHaveBeenCalledWith("daemon-skip", { root: missingConfigOnly.root, reason: "config-missing", misses: 1 });
+
+    // Miss 3: both are pruned and surviving nested store runs `git worktree prune`.
+    await runCycle(state, deps);
+    expect(unregister).toHaveBeenCalledWith(gone.configPath);
+    expect(unregister).toHaveBeenCalledWith(missingConfigOnly.configPath);
+    expect(prunedStores).toEqual([surviving.sidecarPath]);
+    expect(log).toHaveBeenCalledWith("daemon-prune", { root: gone.root, reason: "directory-missing" });
+    expect(log).toHaveBeenCalledWith("daemon-prune", { root: missingConfigOnly.root, reason: "config-missing" });
   });
 });
