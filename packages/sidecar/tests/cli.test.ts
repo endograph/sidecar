@@ -1095,7 +1095,7 @@ describe("conflict forking", () => {
     git(repo, ["commit", "-am", "main"]);
     git(repo, ["merge", "--no-ff", "sidecar-inbox/test/random"], { check: false });
 
-    forkConflicts(repo, "origin/sidecar-inbox/test/random");
+    forkConflicts(repo, "main", "sidecar-inbox/test/random");
 
     const manifestDir = path.join(repo, ".sidecar-conflicts");
     const manifestPath = path.join(manifestDir, fs.readdirSync(manifestDir)[0]);

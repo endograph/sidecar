@@ -1546,11 +1546,13 @@ describe("sidecar CLI integration", () => {
 
     // The fixture parks the checkout on main; merging moves it back to its
     // inbox branch and does the branch dance in a throwaway worktree, so the
-    // forks land in the pushed main instead of rewriting the user's files.
+    // copy lands in the pushed main instead of rewriting the user's files.
     expect(git(sidecar, ["branch", "--show-current"]).stdout.trim()).toMatch(/^sidecar-inbox\//);
     const mergedFiles = gitRaw(["--git-dir", remote, "ls-tree", "-r", "--name-only", "main"]).stdout.split("\n");
     const conflictFiles = mergedFiles.filter((name) => name.startsWith("notes/") && name.includes(".conflict."));
-    expect(conflictFiles).toHaveLength(2);
+    expect(conflictFiles).toHaveLength(1);
+    expect(gitRaw(["--git-dir", remote, "show", `main:${conflictFiles[0]}`]).stdout).toBe("inbox\n");
+    expect(gitRaw(["--git-dir", remote, "show", "main:notes/plan.md"]).stdout).toBe("main\n");
     const manifestPath = mergedFiles.find((name) => name.startsWith(".sidecar-conflicts/"));
     expect(manifestPath).toBeDefined();
     const manifestText = gitRaw(["--git-dir", remote, "show", `main:${manifestPath}`]).stdout;

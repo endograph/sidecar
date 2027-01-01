@@ -32,7 +32,7 @@ beforeEach(() => {
     const stdout = args[0] === "ls-files"
       ? [...unmerged].map((name) => `100644 ${oursOid} 2\t${name}\0` + `100644 ${theirsOid} 3\t${name}\0`).join("")
       : args.includes("ls-tree") ? `100644 blob ${args.includes("HEAD") ? oursOid : theirsOid}\t${args.at(-1)}\0`
-      : args[1].startsWith(":2:") ? "ours\n" : "theirs\n";
+      : args.at(-1) === oursOid ? "ours\n" : "theirs\n";
     return { status: 0, stdout: Buffer.from(stdout), stderr: Buffer.alloc(0) };
   });
   vi.mocked(git).mockImplementation((_repo, args) => {
@@ -84,8 +84,8 @@ describe("per-path merge resolution", () => {
       ...defaults, rules: [{ glob: "state/**", resolve: "lww" }],
     }, incoming, { forkFiles: true });
 
-    expect(fs.existsSync(path.join(root, "notes/café.md"))).toBe(false);
-    expect(fs.readFileSync(path.join(root, "notes/café.conflict.main.aaaaaaa.md"), "utf8")).toBe("ours\n");
+    expect(fs.readFileSync(path.join(root, "notes/café.md"), "utf8")).toBe("ours\n");
+    expect(fs.readFileSync(path.join(root, "notes/café.conflict.sidecar-inbox-test-abc.bbbbbbb.md"), "utf8")).toBe("theirs\n");
     expect(fs.readFileSync(path.join(root, "state/current.json"), "utf8")).toBe("theirs\n");
     expect(manifests().map((manifest) => [manifest.resolved_by, manifest.paths.map((entry) => entry.path)]).sort()).toEqual([
       ["fork-files", ["notes/café.md"]], ["lww", ["state/current.json"]],

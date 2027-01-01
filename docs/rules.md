@@ -9,8 +9,9 @@ matching files. Put a TOML rules file beside that peer's `.sidecar` config:
 | Notes | `.sidecar.notes` | `.sidecar-rules.notes` |
 | Private | `.sidecar.private` | `.sidecar-rules.private` |
 
-For example, keep both versions of conflicting notes, use last-writer-wins
-for generated state, and leave example credentials unchanged:
+For example, keep both versions of conflicting notes (main's in place, the
+other as a copy), use last-writer-wins for generated state, and leave example
+credentials unchanged:
 
 ```toml
 [[rules]]
@@ -56,14 +57,16 @@ Each entry requires `glob` and at least one policy:
 
 | Property | Values | Effect |
 |---|---|---|
-| `resolve` | `fork`, `lww` | Git merge with conflict forks, or whole-file last writer wins |
+| `resolve` | `fork`, `lww` | Git merge that keeps the published version in place and copies a conflicting one, or whole-file last writer wins |
 | `redaction` | `none`, `secrets`, `secrets+pii` | How its content is filtered when staged |
 
 `lww` chooses one complete file version, even when Git could merge edits
-cleanly. `fork` retains Git's normal clean merges and preserves conflicting
-versions as forks. One merge can use both modes. Manual `sidecar merge`
-requires `--fork-files` if any
-conflicting path uses `fork`; otherwise it aborts before resolving paths.
+cleanly. `fork` retains Git's normal clean merges; on a conflict, main's
+version stays at its path and the incoming one is saved beside it as a copy.
+Rules match the original path, whatever its type on either side.
+
+One merge can use both modes. Manual `sidecar merge` requires `--fork-files` if
+any conflicting path uses `fork`; otherwise it aborts before resolving paths.
 See [conflict behavior and LWW semantics](sync.md#conflicts).
 
 ## Applying changes

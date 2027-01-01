@@ -1193,12 +1193,20 @@ function mergeInboxBranchesAt(
   }
 }
 
+/**
+ * Which side of a forked conflict stays at the original path. The rule is that
+ * the published version does: that is "ours" when an inbox is merged into
+ * main, and "theirs" when a branch still private to this machine takes in the
+ * remote's.
+ */
+type KeptSide = "ours" | "theirs";
+
 /** Merge into the current branch, applying path policy before any commit. */
 export function mergeInboxBranch(
   repo: string,
   config: SidecarConfig,
   remoteBranch: string,
-  options: { forkFiles: boolean },
+  options: { forkFiles: boolean; keep?: KeptSide },
 ): boolean {
   if (isAncestor(repo, remoteBranch, "HEAD")) return false;
   // --no-ff prevents a fast-forward from bypassing --no-commit. Disabling
@@ -1223,12 +1231,13 @@ export function resolveMergeConflicts(
   repo: string,
   config: SidecarConfig,
   remoteBranch: string,
-  options: { forkFiles: boolean },
+  options: { forkFiles: boolean; keep?: KeptSide },
 ): void {
-  const paths = Object.keys(unmergedPaths(repo));
-  const forkPaths = paths.filter((filePath) => resolveFileRules(config.rules, filePath, {
+  const policy = (filePath: string) => resolveFileRules(config.rules, filePath, {
     resolve: config.resolve, redaction: config.redaction,
-  }).resolve === "fork");
+  }).resolve;
+  const conflicts = conflictsByPath(repo, remoteBranch);
+  const forkPaths = [...conflicts.keys()].filter((filePath) => policy(filePath) === "fork");
 
   // Refuse before modifying any path when a fork needs explicit permission.
   if (forkPaths.length && !options.forkFiles) {
@@ -1237,11 +1246,12 @@ export function resolveMergeConflicts(
   }
   const lwwEnabled = config.resolve === "lww" || config.rules?.some((rule) => rule.resolve === "lww");
   const writes = lwwEnabled ? mergeWrittenPaths(repo, remoteBranch) : undefined;
-  const lwwPaths = writes ? [...new Set([...paths, ...writes.ours, ...writes.theirs])].filter((filePath) =>
-    resolveFileRules(config.rules, filePath, { resolve: config.resolve, redaction: config.redaction }).resolve === "lww",
-  ) : [];
+  const lwwPaths = writes ? [...new Set([
+    ...[...conflicts].filter(([filePath]) => policy(filePath) === "lww").flatMap(([, conflict]) => conflict.indexPaths),
+    ...[...writes.ours, ...writes.theirs].filter((filePath) => policy(filePath) === "lww"),
+  ])] : [];
   const written = lwwPaths.length ? resolveLastWriterWins(repo, config.branch, remoteBranch, lwwPaths, writes) : [];
-  if (forkPaths.length) forkConflicts(repo, remoteBranch, forkPaths);
+  if (forkPaths.length) forkConflicts(repo, config.branch, remoteBranch, { paths: forkPaths, keep: options.keep });
   if (hasUnmergedPaths(repo)) throw new SidecarError("per-path resolution did not clear all unmerged paths");
 
   const suffix = forkPaths.length ? " with forked conflict files" : lwwPaths.length ? ", last writer wins" : "";
@@ -1553,7 +1563,7 @@ export function ensureMainBranch(repo: string, config: SidecarConfig): void {
       console.log(`${remoteBranch} was started over; local ${config.branch} is joined to it and reviewed from there`);
       return;
     }
-    mergeInboxBranch(repo, config, remoteBranch, { forkFiles: true });
+    mergeInboxBranch(repo, config, remoteBranch, { forkFiles: true, keep: "theirs" });
     return;
   }
   // Diverged: another machine won a push race. Local commits beyond the
@@ -1983,7 +1993,7 @@ export function syncBranchBeforePush(
 
   // Rebasing can combine clean hunks before canonical merging ever sees the
   // file. Reconcile divergent inbox tips with the same whole-file policy.
-  mergeInboxBranch(repo, { ...config, branch }, remoteBranch, { forkFiles: true });
+  mergeInboxBranch(repo, { ...config, branch }, remoteBranch, { forkFiles: true, keep: "theirs" });
   return false;
 }
 
@@ -2021,93 +2031,178 @@ export function pushBranch(repo: string, branch: string): void {
   console.log(`pushed ${paint("brand", branch)}`);
 }
 
-export function forkConflicts(repo: string, remoteBranch: string, selectedPaths?: string[]): void {
-  const conflicts = selectConflictPaths(unmergedEntries(repo), selectedPaths);
-  if (!Object.keys(conflicts).length) {
-    throw new SidecarError("merge reported conflicts, but no unmerged paths were found");
+/**
+ * Settles conflicts so that every path still exists and no version is lost.
+ * One side's version stays whole at the original path; the other's is saved
+ * beside it as a conflict copy. Time plays no part in which (that is `lww`).
+ *
+ * - A deletion never beats an edit: the edited version stays, or returns, and
+ *   there is no second version to copy.
+ * - A file on one side and a directory on the other cannot share a path. The
+ *   kept side's stays complete, and the other goes to the copy path whole.
+ */
+export function forkConflicts(
+  repo: string,
+  canonicalBranch: string,
+  remoteBranch: string,
+  options: { paths?: string[]; keep?: KeptSide } = {},
+): void {
+  const keep = options.keep ?? "ours";
+  const conflicts = conflictsByPath(repo, remoteBranch);
+  const selected = new Set(options.paths ?? conflicts.keys());
+  const branch = remoteBranchName(remoteBranch) || remoteBranch;
+  const sides = {
+    ours: { stage: 2, ref: "HEAD", label: keep === "ours" ? canonicalBranch : "local" },
+    theirs: { stage: 3, ref: remoteBranch, label: branch },
+  } as const;
+
+  // Read every version before changing anything: an unreadable one is an
+  // error, never a deletion that can be silently skipped.
+  const plans: ForkPlan[] = [];
+  const replaced = new Set<string>();
+  for (const [conflictPath, conflict] of [...conflicts].sort(([left], [right]) => left < right ? -1 : 1)) {
+    if (!selected.has(conflictPath)) continue;
+    // Settled as part of the directory it sits in.
+    if (ancestors(conflictPath).some((parent) => replaced.has(parent))) continue;
+    const version = (side: KeptSide): ForkVersion | undefined => {
+      const { stage, ref, label } = sides[side];
+      const entry = conflict[side];
+      // Git moves a file aside only when something of another type holds its path.
+      const tree = !entry && conflict.indexPaths.some((name) => name !== conflictPath)
+        ? gitTreeEntry(repo, ref, conflictPath)
+        : undefined;
+      if (tree?.type === "tree") {
+        replaced.add(conflictPath);
+        return { stage, label, oid: tree.oid, files: readTree(repo, ref, conflictPath) };
+      }
+      return entry && { stage, label, oid: entry.oid, files: [readForkFile(repo, entry, conflictPath, "")] };
+    };
+    const ours = version("ours");
+    const theirs = version("theirs");
+    const [first, second] = keep === "ours" ? [ours, theirs] : [theirs, ours];
+    const kept = first ?? second;
+    if (!kept) throw new SidecarError(`conflict has no version to keep for ${conflictPath}`);
+    plans.push({ path: conflictPath, indexPaths: conflict.indexPaths, kept, copied: first && second });
   }
+  if (!plans.length) throw new SidecarError("merge reported conflicts, but no unmerged paths were found");
 
   const timestamp = utcTimestamp();
-  const branch = remoteBranchName(remoteBranch) || remoteBranch;
-  const branchLabel = slug(branch);
-  const manifestLabel = fileLabel(branch);
-  const manifest: ConflictManifest = {
-    timestamp,
-    resolved_by: "fork-files",
-    source_branch: branch,
-    paths: [],
-  };
-
-  // Read every expected version before removing any original. A deleted side
-  // has no index entry; an unreadable existing entry is an error, never a
-  // deletion that can be silently skipped.
-  const prepared = Object.entries(conflicts).sort(([left], [right]) => left.localeCompare(right)).map(
-    ([conflictPath, stages]) => ({
-      conflictPath,
-      stages,
-      blobs: Object.fromEntries([2, 3].filter((stage) => stages[stage]).map((stage) => {
-        const entry = stages[stage];
-        if (!["100644", "100755", "120000"].includes(entry.mode)) {
-          throw new SidecarError(`cannot fork unsupported mode ${entry.mode} for ${conflictPath}`);
-        }
-        const blob = showStage(repo, stage, conflictPath);
-        if (blob === undefined) throw new SidecarError(`could not read conflict stage ${stage} for ${conflictPath}`);
-        return [stage, blob];
-      })),
-    }),
-  );
-
-  for (const { conflictPath, stages, blobs } of prepared) {
-    const versions: ConflictVersion[] = [];
-    for (const [stage, label] of [
-      [2, "main"],
-      [3, branchLabel],
-    ] as const) {
-      const blob = blobs[stage];
-      if (blob === undefined) continue;
-      const { oid, mode } = stages[stage];
-      const outPath = forkPath(conflictPath, label, oid);
-      const fullOut = path.join(repo, outPath);
-      fs.mkdirSync(path.dirname(fullOut), { recursive: true });
-      // Replace an old fork without following a symlink, and preserve the
-      // index mode so executable files and symlink versions stay usable.
-      fs.rmSync(fullOut, { force: true });
-      if (mode === "120000") fs.symlinkSync(blob.toString("utf8"), fullOut);
-      else {
-        fs.writeFileSync(fullOut, blob);
-        fs.chmodSync(fullOut, mode === "100755" ? 0o755 : 0o644);
-      }
-      git(repo, ["add", "--", `:(literal)${outPath}`]);
-      versions.push({
-        stage,
-        label,
-        oid,
-        path: outPath,
-        sha256: crypto.createHash("sha256").update(blob).digest("hex"),
-      });
-    }
-
-    git(repo, ["rm", "-f", "--", `:(literal)${conflictPath}`]);
-
-    manifest.paths.push({ path: conflictPath, versions });
+  const manifest: ConflictManifest = { timestamp, resolved_by: "fork-files", source_branch: branch, paths: [] };
+  for (const { path: conflictPath, indexPaths, kept, copied } of plans) {
+    // Paths Git made up to hold a moved-aside file, and a directory's whole
+    // contents, go first; writing the kept version replaces any other entry.
+    const stale = indexPaths.filter((name) => name !== conflictPath);
+    if (replaced.has(conflictPath)) stale.push(conflictPath);
+    if (stale.length) git(repo, ["rm", "-r", "-f", "--ignore-unmatch", "--", ...stale.map((name) => `:(literal)${name}`)]);
+    const versions = placeVersion(repo, kept, conflictPath);
+    if (copied) versions.push(...placeVersion(repo, copied, forkPath(conflictPath, copied.label, copied.oid)));
+    manifest.paths.push({ path: conflictPath, kept: kept.label, versions });
   }
 
-  const manifestDir = path.join(repo, ".sidecar-conflicts");
+  const manifestDir = path.join(repo, CONFLICTS_DIR);
   fs.mkdirSync(manifestDir, { recursive: true });
-  const manifestPath = path.join(manifestDir, `${timestamp}-${manifestLabel}-fork-files.json`);
+  // Two merges of one inbox can share a second; neither may erase the other's record.
+  const manifestBase = path.join(manifestDir, `${timestamp}-${fileLabel(branch)}`);
+  let manifestPath = `${manifestBase}-fork-files.json`;
+  for (let n = 2; fs.existsSync(manifestPath); n += 1) manifestPath = `${manifestBase}-${n}-fork-files.json`;
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-  git(repo, ["add", "--", `:(literal)${path.relative(repo, manifestPath)}`]);
-  if (Object.keys(selectConflictPaths(unmergedPaths(repo), selectedPaths)).length) {
-    throw new SidecarError("fork-files did not clear all unmerged paths");
+  git(repo, ["add", "-f", "--", `:(literal)${path.relative(repo, manifestPath)}`]);
+  const copies = plans.filter((plan) => plan.copied).length;
+  console.log(`kept ${plans.length} conflicting path(s) in place; saved ${copies} other version(s) as conflict copies`);
+}
+
+const CONFLICTS_DIR = ".sidecar-conflicts";
+
+type ForkFile = { entry: TreeEntry; blob: Buffer; /** Path within a directory version; empty for a file. */ sub: string };
+type ForkVersion = { stage: number; label: string; oid: string; files: ForkFile[] };
+type ForkPlan = { path: string; indexPaths: string[]; kept: ForkVersion; copied?: ForkVersion };
+
+function ancestors(filePath: string): string[] {
+  const parents: string[] = [];
+  for (let parent = path.posix.dirname(filePath); parent !== "."; parent = path.posix.dirname(parent)) parents.push(parent);
+  return parents;
+}
+
+function readForkFile(repo: string, entry: TreeEntry, filePath: string, sub: string): ForkFile {
+  if (!["100644", "100755", "120000"].includes(entry.mode)) {
+    throw new SidecarError(`cannot fork unsupported mode ${entry.mode} for ${filePath}`);
   }
+  const blob = gitBytes(repo, ["cat-file", "blob", entry.oid], { check: false });
+  if (blob.status !== 0) throw new SidecarError(`could not read conflicting version ${entry.oid} of ${filePath}`);
+  return { entry, blob: blob.stdout, sub };
+}
+
+function readTree(repo: string, ref: string, dir: string): ForkFile[] {
+  return lsTree(repo, ["-r", ref, "--", `${dir}/`])
+    .map(({ mode, oid, name }) => readForkFile(repo, { mode, oid }, name, name.slice(dir.length + 1)));
+}
+
+/** Writes and stages one version, file or directory, at `target`. */
+function placeVersion(repo: string, { stage, label, files }: ForkVersion, target: string): ConflictVersion[] {
+  return files.map(({ entry: { mode, oid }, blob, sub }) => {
+    const outPath = sub ? path.posix.join(target, sub) : target;
+    const fullOut = path.join(repo, outPath);
+    fs.mkdirSync(path.dirname(fullOut), { recursive: true });
+    // Replace what is there without following a symlink, and preserve the
+    // mode so executable files and symlink versions stay usable.
+    fs.rmSync(fullOut, { force: true });
+    if (mode === "120000") fs.symlinkSync(blob.toString("utf8"), fullOut);
+    else {
+      fs.writeFileSync(fullOut, blob);
+      fs.chmodSync(fullOut, mode === "100755" ? 0o755 : 0o644);
+    }
+    // -f: a tracked file can match .gitignore, and its copy is as wanted.
+    git(repo, ["add", "-f", "--", `:(literal)${outPath}`]);
+    return { stage, label, mode, oid, path: outPath, sha256: crypto.createHash("sha256").update(blob).digest("hex") };
+  });
 }
 
 type ConflictManifest = {
   timestamp: string;
   resolved_by: "fork-files";
   source_branch: string;
-  paths: Array<{ path: string; versions: ConflictVersion[] }>;
+  /** `kept` is the label of the version left at `path`. A lone version means the other side had deleted it. */
+  paths: Array<{ path: string; kept: string; versions: ConflictVersion[] }>;
 };
+
+/**
+ * Conflict copies still waiting for someone, grouped by the path they came
+ * from: those a manifest names that exist in this checkout. Deleting a copy is
+ * how it is resolved. Manifests sync in from other machines, so nothing in one
+ * is trusted beyond naming a file inside the checkout.
+ */
+export function readConflictCopies(repo: string): Array<{ path: string; copies: string[] }> {
+  const dir = path.join(repo, CONFLICTS_DIR);
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).filter((name) => name.endsWith("-fork-files.json"));
+  } catch {
+    return [];
+  }
+  const found = new Map<string, Set<string>>();
+  for (const name of names) {
+    let entries: unknown;
+    try {
+      entries = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"))?.paths;
+    } catch {
+      continue; // Unreadable or edited by hand; the copies themselves are still on disk.
+    }
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (typeof entry?.path !== "string" || !Array.isArray(entry.versions)) continue;
+      for (const version of entry.versions) {
+        const copy = version?.path;
+        if (typeof copy !== "string" || copy.includes("\0") || !path.posix.basename(copy) || path.isAbsolute(copy) || copy.split("/").includes("..")) continue;
+        // The kept version is listed at the original path, or inside it for a directory.
+        if (copy === entry.path || copy.startsWith(`${entry.path}/`)) continue;
+        if (!fs.lstatSync(path.join(repo, copy), { throwIfNoEntry: false })) continue;
+        found.set(entry.path, (found.get(entry.path) ?? new Set()).add(copy));
+      }
+    }
+  }
+  return [...found].map(([filePath, copies]) => ({ path: filePath, copies: [...copies].sort() }))
+    .sort((left, right) => left.path < right.path ? -1 : 1);
+}
 
 /** Select an entire parent entry for every LWW path; never keep merged content. */
 export function resolveLastWriterWins(
@@ -2198,19 +2293,26 @@ type TreeEntry = { mode: string; oid: string };
 function entryKey(entry: TreeEntry | undefined): string {
   return entry ? `${entry.mode}:${entry.oid}` : "~deleted";
 }
+function lsTree(repo: string, args: string[]): Array<TreeEntry & { type: string; name: string }> {
+  return gitBytes(repo, ["--literal-pathspecs", "ls-tree", "-z", "--full-tree", ...args]).stdout.toString("utf8")
+    .split("\0").filter(Boolean).map((record) => {
+      const separator = record.indexOf("\t");
+      const [mode, type, oid] = record.slice(0, separator).split(" ");
+      return { mode, type, oid, name: record.slice(separator + 1) };
+    });
+}
+/** What `ref` holds at exactly this path, a directory (`tree`) included. */
+function gitTreeEntry(repo: string, ref: string, filePath: string): (TreeEntry & { type: string }) | undefined {
+  return lsTree(repo, [ref, "--", filePath]).find((entry) => entry.name === filePath);
+}
 function treeEntry(repo: string, ref: string, filePath: string): TreeEntry | undefined {
-  const records = gitBytes(repo, ["--literal-pathspecs", "ls-tree", "-z", "--full-tree", ref, "--", filePath]).stdout.toString("utf8").split("\0");
-  for (const record of records) {
-    const separator = record.indexOf("\t");
-    if (separator < 0 || record.slice(separator + 1) !== filePath) continue;
-    const [mode, type, oid] = record.slice(0, separator).split(" ");
-    if (type === "tree") return undefined;
-    if (type !== "blob" || !["100644", "100755", "120000"].includes(mode)) {
-      throw new SidecarError(`cannot select unsupported Git entry ${mode} for ${filePath}`);
-    }
-    return { mode, oid };
+  const entry = gitTreeEntry(repo, ref, filePath);
+  if (!entry || entry.type === "tree") return undefined;
+  const { mode, type, oid } = entry;
+  if (type !== "blob" || !["100644", "100755", "120000"].includes(mode)) {
+    throw new SidecarError(`cannot select unsupported Git entry ${mode} for ${filePath}`);
   }
-  return undefined;
+  return { mode, oid };
 }
 
 function lwwTrailerPrefix(filePath: string): string {
@@ -2281,6 +2383,7 @@ function recordedLwwEvent(body: string[], prefix: string): WriteEvent | undefine
 type ConflictVersion = {
   stage: number;
   label: string;
+  mode: string;
   oid: string;
   path: string;
   sha256: string;
@@ -2340,9 +2443,36 @@ export function hasUnmergedPaths(repo: string): boolean {
   return Object.keys(unmergedPaths(repo)).length > 0;
 }
 
-export function showStage(repo: string, stage: number, conflictPath: string): Buffer | undefined {
-  const result = gitBytes(repo, ["show", `:${stage}:${conflictPath}`], { check: false });
-  return result.status === 0 ? result.stdout : undefined;
+type PathConflict = { ours?: TreeEntry; theirs?: TreeEntry; /** Where the index holds it. */ indexPaths: string[] };
+
+/**
+ * Unmerged entries keyed by the path each side actually committed. When the
+ * sides hold different types at one path (a file and a directory, a file and a
+ * symlink), Git records one of them under a name of its own, `<path>~<branch>`,
+ * which no one committed and no path rule could match.
+ */
+function conflictsByPath(repo: string, remoteBranch: string): Map<string, PathConflict> {
+  const conflicts = new Map<string, PathConflict>();
+  for (const [indexPath, stages] of Object.entries(unmergedEntries(repo))) {
+    const filePath = committedPath(repo, remoteBranch, indexPath, stages);
+    const conflict = conflicts.get(filePath) ?? { indexPaths: [] };
+    conflict.indexPaths.push(indexPath);
+    if (stages[2]) conflict.ours = stages[2];
+    if (stages[3]) conflict.theirs = stages[3];
+    conflicts.set(filePath, conflict);
+  }
+  return conflicts;
+}
+
+function committedPath(repo: string, remoteBranch: string, indexPath: string, stages: Record<number, UnmergedEntry>): string {
+  if (Boolean(stages[2]) === Boolean(stages[3])) return indexPath;
+  const [ref, entry] = stages[2] ? ["HEAD", stages[2]] : [remoteBranch, stages[3]];
+  const marker = indexPath.lastIndexOf(`~${ref.replaceAll("/", "_")}`);
+  if (marker <= 0 || !/^(_\d+)?$/.test(indexPath.slice(marker + 1 + ref.length))) return indexPath;
+  // A file can really be called that; trust the name only if the side lacks it.
+  const original = indexPath.slice(0, marker);
+  if (gitTreeEntry(repo, ref, indexPath) || gitTreeEntry(repo, ref, original)?.oid !== entry.oid) return indexPath;
+  return original;
 }
 
 /**

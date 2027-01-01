@@ -103,11 +103,13 @@ faster, and it does not edit `.sidecar` to turn review off. See
 Use separate files for independent handoffs when possible. A single shared
 file becomes a place where concurrent changes must be reconciled.
 
-`fork` allows Git to combine clean edits and preserves conflicting versions
-as separate files. A `.sidecar-conflicts/` manifest maps those files back to
-the original path. An agent resolving a fork reads the relevant versions,
-writes the intended combined result at the original path, and removes the
-superseded forks. Keep unrelated forks and the manifest's recovery information.
+`fork` allows Git to combine clean edits. On a conflict, main's version stays at
+the original path and the other is saved as a copy beside it, so the original
+may not hold the edit an agent just made. `sidecar status` lists the copies,
+and a `.sidecar-conflicts/` manifest maps them back to the original path. An
+agent resolving one reads both versions, writes the intended combined result at
+the original path, and removes the superseded copies. Keep unrelated copies and
+the manifest's recovery information.
 
 `lww` means **whole-file last writer wins**: one complete version survives,
 even when edits touch different lines. A winning deletion removes the path.

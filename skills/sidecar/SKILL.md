@@ -83,10 +83,13 @@ Rules are `.sidecar-rules` for the default peer and `.sidecar-rules.NAME` for
 named peers, beside their configs. Globs are checkout-relative; later matches
 override only specified properties. Peers do not inherit rules from each other.
 
-- `fork`: Git merges clean edits normally. Conflicting versions become fork
-  files recorded in `.sidecar-conflicts/`. To resolve one, read the manifest
-  and versions, write the intended result at the original path, and remove
-  the superseded forks as part of that resolution. Then sync the selected peer.
+- `fork`: Git merges clean edits normally. On a conflict main's
+  version stays at the original path and the other becomes a `.conflict.` copy
+  beside it, listed by `sidecar status` and recorded in `.sidecar-conflicts/`.
+  (2.1.3 and older move every version to a copy and remove the original.) To
+  resolve one, read the manifest and versions, write the intended result at the
+  original path, and remove the superseded copies as part of that resolution.
+  Then sync the selected peer.
 - `lww`: keep the newest whole file version, including a winning deletion;
   never combine its contents. Use separate paths if concurrent contributions
   must all survive.
