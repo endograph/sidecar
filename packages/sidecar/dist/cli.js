@@ -5971,21 +5971,25 @@ function mergeInboxBranch(repo, config, remoteBranch, options) {
   }
 }
 function resolveMergeConflicts(repo, config, remoteBranch, options) {
-  const paths = Object.keys(unmergedPaths(repo));
-  const forkPaths = paths.filter((filePath) => resolveFileRules(config.rules, filePath, {
+  const policy = (filePath) => resolveFileRules(config.rules, filePath, {
     resolve: config.resolve,
     redaction: config.redaction
-  }).resolve === "fork");
+  }).resolve;
+  const conflicts = conflictsByPath(repo, remoteBranch);
+  const forkPaths = [...conflicts.keys()].filter((filePath) => policy(filePath) === "fork");
   if (forkPaths.length && !options.forkFiles) {
     git(repo, ["merge", "--abort"], { check: false });
     throw new SidecarError(`merge conflict in ${remoteBranch}; rerun with --fork-files`);
   }
   const lwwEnabled = config.resolve === "lww" || config.rules?.some((rule) => rule.resolve === "lww");
   const writes = lwwEnabled ? mergeWrittenPaths(repo, remoteBranch) : undefined;
-  const lwwPaths = writes ? [...new Set([...paths, ...writes.ours, ...writes.theirs])].filter((filePath) => resolveFileRules(config.rules, filePath, { resolve: config.resolve, redaction: config.redaction }).resolve === "lww") : [];
+  const lwwPaths = writes ? [...new Set([
+    ...[...conflicts].filter(([filePath]) => policy(filePath) === "lww").flatMap(([, conflict]) => conflict.indexPaths),
+    ...[...writes.ours, ...writes.theirs].filter((filePath) => policy(filePath) === "lww")
+  ])] : [];
   const written = lwwPaths.length ? resolveLastWriterWins(repo, config.branch, remoteBranch, lwwPaths, writes) : [];
   if (forkPaths.length)
-    forkConflicts(repo, remoteBranch, forkPaths);
+    forkConflicts(repo, config.branch, remoteBranch, { paths: forkPaths, keep: options.keep });
   if (hasUnmergedPaths(repo))
     throw new SidecarError("per-path resolution did not clear all unmerged paths");
   const suffix = forkPaths.length ? " with forked conflict files" : lwwPaths.length ? ", last writer wins" : "";
@@ -6183,7 +6187,7 @@ function ensureMainBranch(repo, config) {
       console.log(`${remoteBranch} was started over; local ${config.branch} is joined to it and reviewed from there`);
       return;
     }
-    mergeInboxBranch(repo, config, remoteBranch, { forkFiles: true });
+    mergeInboxBranch(repo, config, remoteBranch, { forkFiles: true, keep: "theirs" });
     return;
   }
   const tip = git(repo, ["rev-parse", "--short", "HEAD"]).stdout.trim();
@@ -6462,7 +6466,7 @@ function syncBranchBeforePush(repo, branch, config, options = {}) {
     git(repo, ["merge", "--ff-only", remoteBranch]);
     return true;
   }
-  mergeInboxBranch(repo, { ...config, branch }, remoteBranch, { forkFiles: true });
+  mergeInboxBranch(repo, { ...config, branch }, remoteBranch, { forkFiles: true, keep: "theirs" });
   return false;
 }
 function refreshInboxFromMain(repo, config, inbox) {
@@ -6486,76 +6490,135 @@ function pushBranch(repo, branch) {
   git(repo, ["push", "--no-follow-tags", "-u", "origin", `HEAD:refs/heads/${branch}`]);
   console.log(`pushed ${paint("brand", branch)}`);
 }
-function forkConflicts(repo, remoteBranch, selectedPaths) {
-  const conflicts = selectConflictPaths(unmergedEntries(repo), selectedPaths);
-  if (!Object.keys(conflicts).length) {
-    throw new SidecarError("merge reported conflicts, but no unmerged paths were found");
-  }
-  const timestamp = utcTimestamp();
+function forkConflicts(repo, canonicalBranch, remoteBranch, options = {}) {
+  const keep = options.keep ?? "ours";
+  const conflicts = conflictsByPath(repo, remoteBranch);
+  const selected = new Set(options.paths ?? conflicts.keys());
   const branch = remoteBranchName(remoteBranch) || remoteBranch;
-  const branchLabel = slug(branch);
-  const manifestLabel = fileLabel(branch);
-  const manifest = {
-    timestamp,
-    resolved_by: "fork-files",
-    source_branch: branch,
-    paths: []
+  const sides = {
+    ours: { stage: 2, ref: "HEAD", label: keep === "ours" ? canonicalBranch : "local" },
+    theirs: { stage: 3, ref: remoteBranch, label: branch }
   };
-  const prepared = Object.entries(conflicts).sort(([left], [right]) => left.localeCompare(right)).map(([conflictPath, stages]) => ({
-    conflictPath,
-    stages,
-    blobs: Object.fromEntries([2, 3].filter((stage) => stages[stage]).map((stage) => {
-      const entry = stages[stage];
-      if (!["100644", "100755", "120000"].includes(entry.mode)) {
-        throw new SidecarError(`cannot fork unsupported mode ${entry.mode} for ${conflictPath}`);
+  const plans = [];
+  const replaced = new Set;
+  for (const [conflictPath, conflict] of [...conflicts].sort(([left], [right]) => left < right ? -1 : 1)) {
+    if (!selected.has(conflictPath))
+      continue;
+    if (ancestors(conflictPath).some((parent) => replaced.has(parent)))
+      continue;
+    const version = (side) => {
+      const { stage, ref, label } = sides[side];
+      const entry = conflict[side];
+      const tree = !entry && conflict.indexPaths.some((name) => name !== conflictPath) ? gitTreeEntry(repo, ref, conflictPath) : undefined;
+      if (tree?.type === "tree") {
+        replaced.add(conflictPath);
+        return { stage, label, oid: tree.oid, files: readTree(repo, ref, conflictPath) };
       }
-      const blob = showStage(repo, stage, conflictPath);
-      if (blob === undefined)
-        throw new SidecarError(`could not read conflict stage ${stage} for ${conflictPath}`);
-      return [stage, blob];
-    }))
-  }));
-  for (const { conflictPath, stages, blobs } of prepared) {
-    const versions = [];
-    for (const [stage, label] of [
-      [2, "main"],
-      [3, branchLabel]
-    ]) {
-      const blob = blobs[stage];
-      if (blob === undefined)
-        continue;
-      const { oid, mode } = stages[stage];
-      const outPath = forkPath(conflictPath, label, oid);
-      const fullOut = path9.join(repo, outPath);
-      fs9.mkdirSync(path9.dirname(fullOut), { recursive: true });
-      fs9.rmSync(fullOut, { force: true });
-      if (mode === "120000")
-        fs9.symlinkSync(blob.toString("utf8"), fullOut);
-      else {
-        fs9.writeFileSync(fullOut, blob);
-        fs9.chmodSync(fullOut, mode === "100755" ? 493 : 420);
-      }
-      git(repo, ["add", "--", `:(literal)${outPath}`]);
-      versions.push({
-        stage,
-        label,
-        oid,
-        path: outPath,
-        sha256: crypto5.createHash("sha256").update(blob).digest("hex")
-      });
-    }
-    git(repo, ["rm", "-f", "--", `:(literal)${conflictPath}`]);
-    manifest.paths.push({ path: conflictPath, versions });
+      return entry && { stage, label, oid: entry.oid, files: [readForkFile(repo, entry, conflictPath, "")] };
+    };
+    const ours = version("ours");
+    const theirs = version("theirs");
+    const [first, second] = keep === "ours" ? [ours, theirs] : [theirs, ours];
+    const kept = first ?? second;
+    if (!kept)
+      throw new SidecarError(`conflict has no version to keep for ${conflictPath}`);
+    plans.push({ path: conflictPath, indexPaths: conflict.indexPaths, kept, copied: first && second });
   }
-  const manifestDir = path9.join(repo, ".sidecar-conflicts");
+  if (!plans.length)
+    throw new SidecarError("merge reported conflicts, but no unmerged paths were found");
+  const timestamp = utcTimestamp();
+  const manifest = { timestamp, resolved_by: "fork-files", source_branch: branch, paths: [] };
+  for (const { path: conflictPath, indexPaths, kept, copied } of plans) {
+    const stale = indexPaths.filter((name) => name !== conflictPath);
+    if (replaced.has(conflictPath))
+      stale.push(conflictPath);
+    if (stale.length)
+      git(repo, ["rm", "-r", "-f", "--ignore-unmatch", "--", ...stale.map((name) => `:(literal)${name}`)]);
+    const versions = placeVersion(repo, kept, conflictPath);
+    if (copied)
+      versions.push(...placeVersion(repo, copied, forkPath(conflictPath, copied.label, copied.oid)));
+    manifest.paths.push({ path: conflictPath, kept: kept.label, versions });
+  }
+  const manifestDir = path9.join(repo, CONFLICTS_DIR);
   fs9.mkdirSync(manifestDir, { recursive: true });
-  const manifestPath = path9.join(manifestDir, `${timestamp}-${manifestLabel}-fork-files.json`);
+  const manifestBase = path9.join(manifestDir, `${timestamp}-${fileLabel(branch)}`);
+  let manifestPath = `${manifestBase}-fork-files.json`;
+  for (let n = 2;fs9.existsSync(manifestPath); n += 1)
+    manifestPath = `${manifestBase}-${n}-fork-files.json`;
   fs9.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}
 `, "utf8");
-  git(repo, ["add", "--", `:(literal)${path9.relative(repo, manifestPath)}`]);
-  if (Object.keys(selectConflictPaths(unmergedPaths(repo), selectedPaths)).length) {
-    throw new SidecarError("fork-files did not clear all unmerged paths");
+  git(repo, ["add", "-f", "--", `:(literal)${path9.relative(repo, manifestPath)}`]);
+  const copies = plans.filter((plan) => plan.copied).length;
+  console.log(`kept ${plans.length} conflicting path(s) in place; saved ${copies} other version(s) as conflict copies`);
+}
+function ancestors(filePath) {
+  const parents = [];
+  for (let parent = path9.posix.dirname(filePath);parent !== "."; parent = path9.posix.dirname(parent))
+    parents.push(parent);
+  return parents;
+}
+function readForkFile(repo, entry, filePath, sub) {
+  if (!["100644", "100755", "120000"].includes(entry.mode)) {
+    throw new SidecarError(`cannot fork unsupported mode ${entry.mode} for ${filePath}`);
   }
+  const blob = gitBytes(repo, ["cat-file", "blob", entry.oid], { check: false });
+  if (blob.status !== 0)
+    throw new SidecarError(`could not read conflicting version ${entry.oid} of ${filePath}`);
+  return { entry, blob: blob.stdout, sub };
+}
+function readTree(repo, ref, dir) {
+  return lsTree(repo, ["-r", ref, "--", `${dir}/`]).map(({ mode, oid, name }) => readForkFile(repo, { mode, oid }, name, name.slice(dir.length + 1)));
+}
+function placeVersion(repo, { stage, label, files }, target) {
+  return files.map(({ entry: { mode, oid }, blob, sub }) => {
+    const outPath = sub ? path9.posix.join(target, sub) : target;
+    const fullOut = path9.join(repo, outPath);
+    fs9.mkdirSync(path9.dirname(fullOut), { recursive: true });
+    fs9.rmSync(fullOut, { force: true });
+    if (mode === "120000")
+      fs9.symlinkSync(blob.toString("utf8"), fullOut);
+    else {
+      fs9.writeFileSync(fullOut, blob);
+      fs9.chmodSync(fullOut, mode === "100755" ? 493 : 420);
+    }
+    git(repo, ["add", "-f", "--", `:(literal)${outPath}`]);
+    return { stage, label, mode, oid, path: outPath, sha256: crypto5.createHash("sha256").update(blob).digest("hex") };
+  });
+}
+function readConflictCopies(repo) {
+  const dir = path9.join(repo, CONFLICTS_DIR);
+  let names;
+  try {
+    names = fs9.readdirSync(dir).filter((name) => name.endsWith("-fork-files.json"));
+  } catch {
+    return [];
+  }
+  const found = new Map;
+  for (const name of names) {
+    let entries;
+    try {
+      entries = JSON.parse(fs9.readFileSync(path9.join(dir, name), "utf8"))?.paths;
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(entries))
+      continue;
+    for (const entry of entries) {
+      if (typeof entry?.path !== "string" || !Array.isArray(entry.versions))
+        continue;
+      for (const version of entry.versions) {
+        const copy = version?.path;
+        if (typeof copy !== "string" || copy.includes("\x00") || !path9.posix.basename(copy) || path9.isAbsolute(copy) || copy.split("/").includes(".."))
+          continue;
+        if (copy === entry.path || copy.startsWith(`${entry.path}/`))
+          continue;
+        if (!fs9.lstatSync(path9.join(repo, copy), { throwIfNoEntry: false }))
+          continue;
+        found.set(entry.path, (found.get(entry.path) ?? new Set).add(copy));
+      }
+    }
+  }
+  return [...found].map(([filePath, copies]) => ({ path: filePath, copies: [...copies].sort() })).sort((left, right) => left.path < right.path ? -1 : 1);
 }
 function resolveLastWriterWins(repo, canonicalBranch, remoteBranch, selectedPaths = Object.keys(unmergedPaths(repo)), writes = mergeWrittenPaths(repo, remoteBranch)) {
   const timestamp = utcTimestamp();
@@ -6625,21 +6688,25 @@ function resolveLastWriterWins(repo, canonicalBranch, remoteBranch, selectedPath
 function entryKey(entry) {
   return entry ? `${entry.mode}:${entry.oid}` : "~deleted";
 }
-function treeEntry(repo, ref, filePath) {
-  const records = gitBytes(repo, ["--literal-pathspecs", "ls-tree", "-z", "--full-tree", ref, "--", filePath]).stdout.toString("utf8").split("\x00");
-  for (const record of records) {
+function lsTree(repo, args) {
+  return gitBytes(repo, ["--literal-pathspecs", "ls-tree", "-z", "--full-tree", ...args]).stdout.toString("utf8").split("\x00").filter(Boolean).map((record) => {
     const separator = record.indexOf("\t");
-    if (separator < 0 || record.slice(separator + 1) !== filePath)
-      continue;
     const [mode, type, oid] = record.slice(0, separator).split(" ");
-    if (type === "tree")
-      return;
-    if (type !== "blob" || !["100644", "100755", "120000"].includes(mode)) {
-      throw new SidecarError(`cannot select unsupported Git entry ${mode} for ${filePath}`);
-    }
-    return { mode, oid };
+    return { mode, type, oid, name: record.slice(separator + 1) };
+  });
+}
+function gitTreeEntry(repo, ref, filePath) {
+  return lsTree(repo, [ref, "--", filePath]).find((entry) => entry.name === filePath);
+}
+function treeEntry(repo, ref, filePath) {
+  const entry = gitTreeEntry(repo, ref, filePath);
+  if (!entry || entry.type === "tree")
+    return;
+  const { mode, type, oid } = entry;
+  if (type !== "blob" || !["100644", "100755", "120000"].includes(mode)) {
+    throw new SidecarError(`cannot select unsupported Git entry ${mode} for ${filePath}`);
   }
-  return;
+  return { mode, oid };
 }
 function lwwTrailerPrefix(filePath) {
   return `sidecar-lww-${crypto5.createHash("sha256").update(filePath).digest("hex")}:`;
@@ -6732,9 +6799,31 @@ function unmergedPaths(repo) {
 function hasUnmergedPaths(repo) {
   return Object.keys(unmergedPaths(repo)).length > 0;
 }
-function showStage(repo, stage, conflictPath) {
-  const result = gitBytes(repo, ["show", `:${stage}:${conflictPath}`], { check: false });
-  return result.status === 0 ? result.stdout : undefined;
+function conflictsByPath(repo, remoteBranch) {
+  const conflicts = new Map;
+  for (const [indexPath, stages] of Object.entries(unmergedEntries(repo))) {
+    const filePath = committedPath(repo, remoteBranch, indexPath, stages);
+    const conflict = conflicts.get(filePath) ?? { indexPaths: [] };
+    conflict.indexPaths.push(indexPath);
+    if (stages[2])
+      conflict.ours = stages[2];
+    if (stages[3])
+      conflict.theirs = stages[3];
+    conflicts.set(filePath, conflict);
+  }
+  return conflicts;
+}
+function committedPath(repo, remoteBranch, indexPath, stages) {
+  if (Boolean(stages[2]) === Boolean(stages[3]))
+    return indexPath;
+  const [ref, entry] = stages[2] ? ["HEAD", stages[2]] : [remoteBranch, stages[3]];
+  const marker = indexPath.lastIndexOf(`~${ref.replaceAll("/", "_")}`);
+  if (marker <= 0 || !/^(_\d+)?$/.test(indexPath.slice(marker + 1 + ref.length)))
+    return indexPath;
+  const original = indexPath.slice(0, marker);
+  if (gitTreeEntry(repo, ref, indexPath) || gitTreeEntry(repo, ref, original)?.oid !== entry.oid)
+    return indexPath;
+  return original;
 }
 function pendingInboxBranches(repo, config) {
   const prefix = inboxPrefix(config);
@@ -6752,7 +6841,7 @@ function pendingInboxBranches(repo, config) {
   });
   return [...local, ...remote].sort();
 }
-var REVIEW_POLICY_KEY = "sidecar.review", WRITTEN_TRAILER = "written:", WRITTEN_TRAILER_LIMIT = 500, REDACTION_FILTER_NAME = "sidecar-redact", REDACTION_FILTER_REVISION = "3", REDACTION_POLICY_FILE = "sidecar-redaction-policy";
+var REVIEW_POLICY_KEY = "sidecar.review", WRITTEN_TRAILER = "written:", WRITTEN_TRAILER_LIMIT = 500, REDACTION_FILTER_NAME = "sidecar-redact", REDACTION_FILTER_REVISION = "3", REDACTION_POLICY_FILE = "sidecar-redaction-policy", CONFLICTS_DIR = ".sidecar-conflicts";
 var init_sync = __esm(() => {
   init_color();
   init_util();
@@ -7817,7 +7906,7 @@ function printPeerStatus({ root, config, configPath }) {
   statusLine("remote", config.remote, "brand");
   statusLine("main branch", config.branch);
   statusLine("inbox branch", inbox);
-  statusLine("conflicts", config.resolve === "lww" ? "last writer wins" : "fork files");
+  statusLine("conflicts", config.resolve === "lww" ? "last writer wins" : "published version stays, the other is saved as a copy");
   if (reviewRequired(config))
     printReviewLine(sidecarPath);
   if (!checkoutPresent) {
@@ -7841,6 +7930,7 @@ function printPeerStatus({ root, config, configPath }) {
   }
   printDaemonLine();
   printLastSyncLine(configPath);
+  printConflictCopies(sidecarPath);
   const pending = pendingStatusInboxBranches(sidecarPath, config);
   if (pending.length) {
     statusLine("pending inbox", String(pending.length), "attn");
@@ -7849,6 +7939,21 @@ function printPeerStatus({ root, config, configPath }) {
   } else {
     statusLine("pending inbox", "none", "quiet");
   }
+}
+function printConflictCopies(sidecarPath) {
+  const conflicts = readConflictCopies(sidecarPath);
+  if (!conflicts.length)
+    return;
+  const total = conflicts.reduce((sum, { copies }) => sum + copies.length, 0);
+  statusLine("unresolved", `${total} conflict ${total === 1 ? "copy" : "copies"} — fold into the original, then delete`, "attn");
+  for (const { path: original, copies } of conflicts) {
+    console.log(`  ${printable(original)}`);
+    for (const copy of copies)
+      console.log(`    ${paint("brand", printable(copy))}`);
+  }
+}
+function printable(name) {
+  return /[\u0000-\u001f\u007f-\u009f]/.test(name) ? JSON.stringify(name) : name;
 }
 function printReviewLine(sidecarPath) {
   const review = hasGitMetadata(sidecarPath) ? openReview(sidecarPath) : undefined;
@@ -7900,6 +8005,7 @@ function statusPayload({ root, name, config, configPath }) {
     familyLinked: checkoutPresent ? !checkoutIsUnlinkedFromFamily(root, config, sidecarPath) : undefined,
     daemon: daemonHealth().text,
     lastSyncAt: readInstances().find((instance) => instance.configPath === configPath)?.lastSyncAt,
+    conflictCopies: checkoutPresent ? readConflictCopies(sidecarPath) : undefined,
     pendingInbox: checkoutPresent ? pendingStatusInboxBranches(sidecarPath, config) : undefined,
     review: reviewRequired(config) ? { required: true, open: checkoutPresent ? openReviewPayload(sidecarPath) : undefined } : undefined
   };

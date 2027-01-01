@@ -20,7 +20,7 @@ import {
 } from "./config.js";
 import { instancePeer, instancesPath, listInstanceStatuses, readInstances, readSettings, sidecarLogPath } from "./state.js";
 import { daemonServiceStatus } from "./service.js";
-import { checkoutIsUnlinkedFromFamily, pendingInboxBranches, readFleetHealth } from "./sync.js";
+import { checkoutIsUnlinkedFromFamily, pendingInboxBranches, readConflictCopies, readFleetHealth } from "./sync.js";
 import { announcePeer, formatRelativeTime, formatTimestampPair, labelLine } from "./ui.js";
 import { type HealthRecord, type HealthState, summarizeHealthStates } from "./health.js";
 import { openReview, reviewAttention } from "./review.js";
@@ -62,7 +62,7 @@ function printPeerStatus({ root, config, configPath }: Peer): void {
   statusLine("remote", config.remote, "brand");
   statusLine("main branch", config.branch);
   statusLine("inbox branch", inbox);
-  statusLine("conflicts", config.resolve === "lww" ? "last writer wins" : "fork files");
+  statusLine("conflicts", config.resolve === "lww" ? "last writer wins" : "published version stays, the other is saved as a copy");
   if (reviewRequired(config)) printReviewLine(sidecarPath);
 
   if (!checkoutPresent) {
@@ -93,6 +93,7 @@ function printPeerStatus({ root, config, configPath }: Peer): void {
   }
   printDaemonLine();
   printLastSyncLine(configPath);
+  printConflictCopies(sidecarPath);
 
   const pending = pendingStatusInboxBranches(sidecarPath, config);
   if (pending.length) {
@@ -101,6 +102,24 @@ function printPeerStatus({ root, config, configPath }: Peer): void {
   } else {
     statusLine("pending inbox", "none", "quiet");
   }
+}
+
+// An edit that lost its path to the published version lives on only as a copy,
+// so the machine that made it has to be told where it went.
+function printConflictCopies(sidecarPath: string): void {
+  const conflicts = readConflictCopies(sidecarPath);
+  if (!conflicts.length) return;
+  const total = conflicts.reduce((sum, { copies }) => sum + copies.length, 0);
+  statusLine("unresolved", `${total} conflict ${total === 1 ? "copy" : "copies"} — fold into the original, then delete`, "attn");
+  for (const { path: original, copies } of conflicts) {
+    console.log(`  ${printable(original)}`);
+    for (const copy of copies) console.log(`    ${paint("brand", printable(copy))}`);
+  }
+}
+
+/** Filenames arrive from other machines; quote one that could steer the terminal. */
+function printable(name: string): string {
+  return /[\u0000-\u001f\u007f-\u009f]/.test(name) ? JSON.stringify(name) : name;
 }
 
 // What holds this checkout's publishing. Machine-local, so it needs no fetch:
@@ -153,6 +172,7 @@ function statusPayload({ root, name, config, configPath }: Peer): Record<string,
     familyLinked: checkoutPresent ? !checkoutIsUnlinkedFromFamily(root, config, sidecarPath) : undefined,
     daemon: daemonHealth().text,
     lastSyncAt: readInstances().find((instance) => instance.configPath === configPath)?.lastSyncAt,
+    conflictCopies: checkoutPresent ? readConflictCopies(sidecarPath) : undefined,
     pendingInbox: checkoutPresent ? pendingStatusInboxBranches(sidecarPath, config) : undefined,
     review: reviewRequired(config) ? { required: true, open: checkoutPresent ? openReviewPayload(sidecarPath) : undefined } : undefined,
   };

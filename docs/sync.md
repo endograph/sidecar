@@ -62,8 +62,8 @@ canonical merge combines only what the remote already has. See
 Each sync snapshots local changes onto a per-machine inbox branch and pushes
 it, then merges all inbox branches into the canonical branch and pushes that.
 Because every machine writes only to its own inbox, a sync never stops you to
-resolve a conflict: when two machines edited the same file, `sync` keeps every
-version as separate forked files instead of blocking. (A manual `sidecar
+resolve a conflict: when two machines edited the same file, `sync` leaves one
+version in place and saves the other as a copy instead of blocking. (A manual `sidecar
 merge` stops on conflict unless you pass `--fork-files`.)
 
 The checkout stays on its inbox branch the whole time: merging happens in a
@@ -78,13 +78,43 @@ merge does with a file both machines edited:
 
 | mode | effect |
 |---|---|
-| `fork` | the default: Git combines clean edits normally. On a conflict, versions become separate files beside the original's path, such as `notes/plan.conflict.main.abc1234.md`, with a manifest under `.sidecar-conflicts/` naming them. Someone folds the forks back by hand. |
+| `fork` | the default: Git combines clean edits normally. On a conflict, the version already on `main` stays at the original path, whole and without conflict markers, and the incoming one is saved beside it, such as `notes/plan.conflict.sidecar-inbox-ana-79ffcdaf92aa.abc1234.md`. A manifest under `.sidecar-conflicts/` says which was kept. Someone folds the copies back by hand. |
 | `lww` | whole-file last writer wins: keep one complete version, even when Git could combine edits cleanly. A winning deletion removes the path. A manifest under `.sidecar-conflicts/` identifies discarded versions; their blobs remain reachable through the merge's parents. |
 
 For example, two machines editing different lines of `state.json` produce
 a combined file under `fork` if Git can merge them cleanly. Under `lww`, one
 machine's complete `state.json` wins; the other edit is not folded into it.
 Rules can select the mode per path, so one sync can use both behaviors.
+
+#### What a fork leaves behind
+
+The original path always still exists afterwards, so scripts and links that
+read it keep working. Which version is there depends on what was published
+first, never on a clock; use `lww` if the newest should win.
+
+- **Both edited, or both added.** Main's version stays; the incoming one
+  becomes a copy. Binary files, symlinks, and executable bits are kept as
+  they were.
+- **One edited, one deleted.** The edit stays, or comes back, in either
+  direction. There is no second version, so no copy; the manifest lists the
+  one version and whose it was. Delete the file again if you still want it gone.
+- **One renamed, one edited.** A rename is a deletion plus an addition, so both
+  names exist: the old one with the edit, the new one as it was renamed.
+- **A file on one side, a directory on the other.** Main's stays complete. The
+  other is saved whole under the copy name, as a directory if it was one.
+
+On the machine whose edit lost, the original now shows main's version and the
+edit is in the copy. `sidecar status` lists every copy still waiting. To
+resolve one, edit the original to what it should say and delete the copy; the
+next sync carries that everywhere. Leave the manifest: it records which Git
+objects held each version.
+
+The machine that performs the merge decides the outcome. Releases up to 2.1.3
+moved every version to a copy and removed the original, so until every machine
+is updated a conflict merged by an older one still does that. No version is
+lost, and the path returns with the next edit or when you restore it.
+
+#### How last writer wins chooses
 
 "More recently" means the file's own change time, not the commit's: every
 snapshot records when each file it commits last changed, so a write that sat

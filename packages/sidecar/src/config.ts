@@ -171,8 +171,8 @@ function sameRemoteKey(remote: string): string {
 }
 
 /**
- * `fork` uses Git's content merge and preserves conflicting versions as
- * separate files beside a manifest. `lww` always selects one complete parent
+ * `fork` uses Git's content merge; on a conflict the published version stays
+ * in place and the other is saved beside it, with a manifest. `lww` always selects one complete parent
  * version using its original write time, even when Git could merge the edits
  * cleanly; it never combines file contents from different writers.
  */

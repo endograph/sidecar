@@ -229,6 +229,10 @@ to it by a local link merge that records "this is what was published". That
 link keeps your later edits from conflicting with your own published ones. It
 changes no file and is never pushed.
 
+When an unpublished edit here does conflict with something published elsewhere,
+the published version takes the original path and yours is saved as
+`<name>.conflict.local.<id>`, to be reviewed like any other change.
+
 ## Limits worth knowing
 
 - **Every machine syncing the peer needs a sidecar that knows about review.**

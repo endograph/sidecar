@@ -40,6 +40,12 @@ automatically by `export *`.
   (the checkout's fast-forward to main) is deferred while the checkout is
   dirty. A step that must rewrite the checkout in place checks `ensureClean`,
   which throws the `dirty-checkout` reason.
+- **A fork never removes the original.** `forkConflicts` leaves the published
+  side's version at the path and copies the other: `ours` when an inbox merges
+  into main, `keep: "theirs"` when a branch private to this machine takes in
+  the remote's. Git stores a file/directory or file/symlink conflict under
+  made-up `<path>~<branch>` names; go through `conflictsByPath`, never raw
+  index paths, so rules and copies use the committed name.
 - **Redaction fails closed.** The clean filter is wired with `required=true`,
   so a stale filter command breaks every `git add` in the checkout. That is why
   `ensureRedactionFilter` re-checks on every path and deinit must always unwire

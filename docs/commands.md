@@ -52,7 +52,7 @@ repository yet becomes one when a remote is named: `sidecar init <remote>
 | `--branch <name>` | canonical branch in the sidecar repo (default `main`) |
 | `--inbox <template>` | inbox branch template (default `sidecar-inbox/{user}/{random}`) |
 | `--redaction <mode>` | what gets redacted on push: `secrets+pii`, `secrets`, or `none` — defaults to `secrets`; see [redaction.md](redaction.md) |
-| `--resolve <mode>` | `fork` (default) uses Git's clean merges and preserves conflicting versions as separate files; `lww` keeps the newest whole file without combining contents — see [Conflicts](sync.md#conflicts) |
+| `--resolve <mode>` | `fork` (default) uses Git's clean merges and, on a conflict, keeps main's version in place and saves the other as a copy; `lww` keeps the newest whole file without combining contents — see [Conflicts](sync.md#conflicts) |
 | `--review <mode>` | `required` holds everything this peer would publish until a review approves it; `off` (default) — see [review.md](review.md) |
 | `--review-timeout <duration>` | how long a review may sit undecided before it needs attention (default `1h`) |
 | `--debounce <duration>` | this repo's least time between remote round trips once edits land (`90s`, `10m`, `1h`, or seconds); the daemon's `--debounce` otherwise — see [Cadence](sync.md#cadence) |
@@ -102,8 +102,8 @@ nothing is left behind silently.
 
 ### `sidecar status [--json] [--peer <name>]`
 
-Shows checkout, daemon health, last sync time, and pending inbox branches,
-one section per peer. See [Reading `sidecar status`](#reading-sidecar-status)
+Shows checkout, daemon health, last sync time, unresolved conflict copies, and
+pending inbox branches, one section per peer. See [Reading `sidecar status`](#reading-sidecar-status)
 below. `--json` prints an array with one object per peer — a single entry
 when the repo has one peer or `--peer` names one.
 
@@ -147,7 +147,8 @@ it, since only an approved review publishes. Takes the same sync lock as `sync`.
 
 Merge remote inbox branches into the canonical branch. With the default
 `resolve = "fork"`, a conflict stops the merge unless `--fork-files` is
-passed, which keeps every side as separate forked files. With
+passed, which leaves main's version in place and saves the incoming one as a
+conflict copy. With
 `resolve = "lww"` the newest whole file wins, including when Git could merge
 the edits cleanly. `--no-push`
 merges locally without pushing. Takes the same sync lock as `sync` and fails
@@ -325,7 +326,7 @@ colored is worth reading:
 | dim | labels, and values that mean "nothing here" (`no`, `none`, `never`) |
 | purple | your repo |
 | yellow | the sidecar — its checkout path and the remote it syncs with |
-| **bold yellow** | something is waiting on you: `dirty: yes`, a pending inbox count, a detached checkout, a checkout parked off its inbox branch, or a review that needs attention |
+| **bold yellow** | something is waiting on you: `dirty: yes`, unresolved conflict copies, a pending inbox count, a detached checkout, a checkout parked off its inbox branch, or a review that needs attention |
 | green | `daemon: running` |
 | red | the daemon should be running and isn't, no global install owns one, or the checkout is missing |
 
@@ -340,6 +341,10 @@ lines together are what a fresh clone sees when its `bun install`/`npm install`
 found no global sidecar to clone for (see [install.md](install.md)).
 `last sync:` comes from the machine-level instance registry and is never colored
 by age: a sidecar only syncs when something changed, so a quiet week is normal.
+An `unresolved:` line appears while conflict copies are waiting to be folded
+back, listing each original with its copies; `--json` has them as
+`conflictCopies`. Deleting a copy is what resolves it (see
+[Conflicts](sync.md#conflicts)).
 A peer with review required adds a `review:` line: the open review, if any,
 and why it needs attention when it does (see [review.md](review.md#needs-attention)).
 
